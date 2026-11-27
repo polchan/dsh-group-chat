@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       you: '我',
       system: '系统',
       send: '发送',
+      queued: '{n} 条消息已排队，当前执行结束后自动发送',
       sending: '正在输入',
       stop: '停止',
       placeholder: '说点什么… 输入 @ 可以点名成员',
@@ -136,6 +137,7 @@ window.__ModuleLoader__.load({
       you: 'You',
       system: 'System',
       send: 'Send',
+      queued: '{n} message(s) queued; they will be sent after the current run finishes',
       sending: 'typing',
       stop: 'Stop',
       placeholder: 'Message the room… type @ to mention a member',
@@ -893,6 +895,7 @@ window.__ModuleLoader__.load({
       const [typingNames, setTypingNames] = useState([])
       const [mentionIndex, setMentionIndex] = useState(0)
       const [draft, setDraft] = useState('')
+      const [queued, setQueued] = useState([])
       const [editor, setEditor] = useState(undefined)
       const [editorError, setEditorError] = useState('')
       const [busyAction, setBusyAction] = useState('')
@@ -998,33 +1001,24 @@ window.__ModuleLoader__.load({
         })
       }
 
-      const send = async () => {
-        if (group === undefined || sending || agentPending.length > 0) return
-        const text = draft.trim()
-        if (text.length === 0) return
-        const mentions = mentionedMembers(text, group.members).map(member => member.id)
-        if (group.mode === 'mention' && mentions.length === 0) {
-          setError(t('mentionRequired'))
-          return
-        }
+      const deliver = async (target, text, mentions, restoreDraft) => {
         const responders = mentions.length > 0
-          ? group.members.filter(member => mentions.includes(member.id))
-          : group.mode === 'all'
-            ? group.members
-            : group.mode === 'mention'
+          ? target.members.filter(member => mentions.includes(member.id))
+          : target.mode === 'all'
+            ? target.members
+            : target.mode === 'mention'
               ? []
-              : [group.members.find(member => member.isLead) ?? group.members[0]]
+              : [target.members.find(member => member.isLead) ?? target.members[0]]
         const agentMembers = responders.filter(member => member !== undefined && member.isAgent === true)
         setError('')
         setSending(true)
-        setSendingGroupId(group.id)
-        setDraft('')
-        optimistic(group, text)
+        setSendingGroupId(target.id)
+        optimistic(target, text)
         setTypingNames(responders.filter(member => member !== undefined && member.isAgent !== true).map(member => member.name))
         try {
-          const payload = await api({ action: 'send', groupId: group.id, text, mentions })
+          const payload = await api({ action: 'send', groupId: target.id, text, mentions })
           setData(payload)
-          const room = payload.state.groups.find(candidate => candidate.id === group.id)
+          const room = payload.state.groups.find(candidate => candidate.id === target.id)
           if (room !== undefined) {
             for (const member of agentMembers) {
               setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
@@ -1050,11 +1044,11 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
           const payload = await refresh()
-          const room = payload?.state.groups.find(candidate => candidate.id === group.id)
+          const room = payload?.state.groups.find(candidate => candidate.id === target.id)
           const lastUser = room === undefined
             ? undefined
             : [...room.messages].reverse().find(message => message.role === 'user')
-          if (lastUser?.text !== text) setDraft(text)
+          if (restoreDraft && lastUser?.text !== text) setDraft(text)
         } finally {
           setSending(false)
           setSendingGroupId(undefined)
@@ -1062,6 +1056,36 @@ window.__ModuleLoader__.load({
           inputRef.current?.focus()
         }
       }
+
+      const send = async () => {
+        if (group === undefined) return
+        const text = draft.trim()
+        if (text.length === 0) return
+        const mentions = mentionedMembers(text, group.members).map(member => member.id)
+        if (group.mode === 'mention' && mentions.length === 0) {
+          setError(t('mentionRequired'))
+          return
+        }
+        setDraft('')
+        if (sending || agentPending.length > 0) {
+          setQueued(current => [...current, { groupId: group.id, text, mentions }])
+          setError('')
+          return
+        }
+        await deliver(group, text, mentions, true)
+      }
+
+      useEffect(() => {
+        if (sending || agentPending.length > 0 || queued.length === 0) return
+        const next = queued[0]
+        const target = data?.state.groups.find(candidate => candidate.id === next.groupId)
+        if (target === undefined) {
+          setQueued(current => current.slice(1))
+          return
+        }
+        setQueued(current => current.slice(1))
+        void deliver(target, next.text, next.mentions, false)
+      }, [sending, agentPending.length, queued, data])
 
       const stop = async () => {
         if (group === undefined) return
@@ -1372,6 +1396,8 @@ window.__ModuleLoader__.load({
                   )),
                 ) : undefined,
                 h('div', { className: 'gc-composer' },
+                  queued.length > 0 ? h('div', { className: 'gc-queued' },
+                    t('queued').replace('{n}', String(queued.length))) : undefined,
                   h('textarea', {
                     ref: inputRef,
                     className: 'gc-composer-input',
@@ -1396,7 +1422,7 @@ window.__ModuleLoader__.load({
                       h('button', {
                         type: 'button',
                         className: 'gc-btn gc-btn-primary',
-                        disabled: sending || agentPending.length > 0 || draft.trim().length === 0,
+                        disabled: draft.trim().length === 0,
                         onClick: () => { void send() },
                       }, h(Glyph, { name: 'send' }), t('send')),
                     ),
@@ -1484,6 +1510,7 @@ window.__ModuleLoader__.load({
       .gc-suggestion { padding: 4px 9px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); font: inherit; font-size: 11px; cursor: pointer; }
       .gc-suggestion:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-composer-wrap { position: relative; padding: 10px 18px 16px; }
+      .gc-queued { margin: 0 0 5px; padding: 4px 8px; border-radius: 6px; background: color-mix(in srgb, #f59e0b 12%, transparent); color: #b45309; font-size: 11px; }
       .gc-composer { border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #fff); padding: 8px 8px 6px 12px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
       .gc-composer:focus-within { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb); }
       .gc-composer-input { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; line-height: 1.55; min-height: 44px; max-height: 180px; }
@@ -1619,7 +1646,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.2' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.3' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

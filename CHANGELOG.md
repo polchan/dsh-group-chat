@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.3
+
+- Allow composing and sending while a room is busy; messages are queued and delivered after the current Agent or bot run.
+- Raise the normal-bot tool-round budget to 32 so long file-reading/batch work is not cut off at six rounds.
+- Show a queue indicator above the composer.
+
 ## v0.6.2
 
 - Replace the free-text workspace field with a DSH directory-picker interaction: choose a folder, see the selected absolute path, and clear it.

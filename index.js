@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.2).
+ * Host half of the Group chat bundle (v0.6.3).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -43,7 +43,7 @@ const HISTORY_CHARS = 18_000
 const CATALOG_TTL = 60_000
 
 /** Tool loop budget per bot turn. */
-const MAX_TOOL_ROUNDS = 6
+const MAX_TOOL_ROUNDS = 32
 
 /** Largest file read by the file tools, in bytes. */
 const MAX_FILE_BYTES = 1_000_000
@@ -153,7 +153,17 @@ function loadState() {
     if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.groups)) {
       return { version: 1, groups: [] }
     }
-    return { version: 1, groups: parsed.groups.map(normalizeGroup).filter(group => group !== undefined) }
+    const groups = parsed.groups.map(normalizeGroup).filter(group => group !== undefined)
+    for (const group of groups) {
+      for (const message of group.messages) {
+        if (message.agentLog === true && message.status === 'running') {
+          message.status = 'error'
+          message.stream = ''
+          message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}⚠ 执行中断（插件重载）`.slice(-12_000)
+        }
+      }
+    }
+    return { version: 1, groups }
   } catch {
     return { version: 1, groups: [] }
   }
@@ -1141,7 +1151,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.2',
+        version: '0.6.3',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
