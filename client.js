@@ -48,6 +48,14 @@ window.__ModuleLoader__.load({
       you: '我',
       system: '系统',
       send: '发送',
+      errors: '报错详情',
+      errorTool: '工具',
+      errorModel: '模型',
+      errorCommand: '命令',
+      errorOutput: '输出',
+      modelError: '模型报错',
+      close: '关闭',
+      errorLegacy: '这条旧记录只保存了退出码，没有命令和输出；新执行的错误会保留完整原因。',
       queued: '{n} 条消息已排队，当前执行结束后自动发送',
       sending: '正在输入',
       stop: '停止',
@@ -137,6 +145,14 @@ window.__ModuleLoader__.load({
       you: 'You',
       system: 'System',
       send: 'Send',
+      errors: 'Error details',
+      errorTool: 'Tool',
+      errorModel: 'Model',
+      errorCommand: 'Command',
+      errorOutput: 'Output',
+      modelError: 'Model error',
+      close: 'Close',
+      errorLegacy: 'This old record only kept the exit code. New failures keep the command and output.',
       queued: '{n} message(s) queued; they will be sent after the current run finishes',
       sending: 'typing',
       stop: 'Stop',
@@ -385,6 +401,8 @@ window.__ModuleLoader__.load({
               name: event.tool,
               ok: event.ok !== false,
               detail: event.detail ?? '',
+              ...event.ok === false && typeof event.command === 'string' ? { command: event.command } : {},
+              ...event.ok === false && typeof event.output === 'string' ? { output: event.output } : {},
             }],
           }
           return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
@@ -792,6 +810,53 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Modal with the full failure reason for one tool/model error. */
+    function ErrorDialog({ t, detail, onClose }) {
+      useEffect(() => {
+        if (detail === undefined) return undefined
+        const onKey = event => { if (event.key === 'Escape') onClose() }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [detail, onClose])
+      if (detail === undefined) return undefined
+      const title = detail.kind === 'tool'
+        ? `${t('errorTool')} · ${detail.name} / ${detail.tool}`
+        : `${t('errorModel')} · ${detail.name}`
+      return h('div', {
+        className: 'gc-modal-backdrop',
+        role: 'presentation',
+        onClick: onClose,
+      },
+        h('section', {
+          className: 'gc-modal gc-error-modal',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': t('errors'),
+          onClick: event => event.stopPropagation(),
+        },
+          h('div', { className: 'gc-modal-head' },
+            h('strong', { className: 'gc-modal-title' }, `⚠ ${title}`),
+            h('button', { type: 'button', className: 'gc-modal-close', onClick: onClose, 'aria-label': t('close') }, '×'),
+          ),
+          h('div', { className: 'gc-modal-body' },
+            h('div', { className: 'gc-error-detail' }, detail.detail),
+            detail.command ? h('div', { className: 'gc-error-block' },
+              h('div', { className: 'gc-error-label' }, t('errorCommand')),
+              h('pre', { className: 'gc-error-pre' }, detail.command),
+            ) : undefined,
+            detail.output ? h('div', { className: 'gc-error-block' },
+              h('div', { className: 'gc-error-label' }, t('errorOutput')),
+              h('pre', { className: 'gc-error-pre gc-error-output' }, detail.output),
+            ) : undefined,
+            detail.kind === 'model' ? h('pre', { className: 'gc-error-pre' }, detail.text) : undefined,
+            detail.kind === 'tool' && detail.command === undefined && detail.output === undefined
+              ? h('p', { className: 'gc-error-note' }, t('errorLegacy'))
+              : undefined,
+          ),
+        ),
+      )
+    }
+
     /** Collapsible execution-log card with its own scroll area. */
     function LogCard({ t, message, onReview }) {
       const [open, setOpen] = useState(message.status === 'running')
@@ -845,7 +910,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview }) {
+    function MessageRow({ t, message, models, onReview, onError }) {
       if (message.agentLog === true || message.role === 'log') {
         return h(LogCard, { t, message, onReview })
       }
@@ -872,12 +937,45 @@ window.__ModuleLoader__.load({
             streaming && (message.text ?? '').length > 0 ? h('span', { className: 'gc-caret', 'aria-hidden': true }) : undefined,
           ),
           tools.length > 0 ? h('div', { className: 'gc-tools' },
-            tools.map((tool, index) => h('span', {
-              key: `${tool.name}-${index}`,
-              className: tool.ok === false ? 'gc-tool gc-tool-error' : 'gc-tool',
-              title: tool.detail ?? '',
-            }, `${tool.ok === false ? '⚠' : '🔧'} ${tool.name}${tool.detail ? ` · ${tool.detail}` : ''}`)),
+            tools.map((tool, index) => {
+              const label = `${tool.ok === false ? '⚠' : '🔧'} ${tool.name}${tool.detail ? ` · ${tool.detail}` : ''}`
+              if (tool.ok === false && typeof onError === 'function') {
+                return h('button', {
+                  key: `${tool.name}-${index}`,
+                  type: 'button',
+                  className: 'gc-tool gc-tool-error gc-tool-button',
+                  title: tool.detail ?? '',
+                  onClick: () => onError({
+                    kind: 'tool',
+                    name: message.name ?? 'Bot',
+                    tool: tool.name,
+                    detail: tool.detail ?? '',
+                    command: tool.command,
+                    output: tool.output,
+                    at: message.at,
+                  }),
+                }, label)
+              }
+              return h('span', {
+                key: `${tool.name}-${index}`,
+                className: tool.ok === false ? 'gc-tool gc-tool-error' : 'gc-tool',
+                title: tool.detail ?? '',
+              }, label)
+            }),
           ) : undefined,
+          message.error === true && tools.every(tool => tool.ok !== false) && typeof onError === 'function'
+            ? h('button', {
+              type: 'button',
+              className: 'gc-model-error',
+              onClick: () => onError({
+                kind: 'model',
+                name: message.name ?? 'Bot',
+                detail: (message.text ?? '').slice(0, 200),
+                text: message.text ?? '',
+                at: message.at,
+              }),
+            }, `⚠ ${t('modelError')}`)
+            : undefined,
         ),
       )
     }
@@ -899,6 +997,7 @@ window.__ModuleLoader__.load({
       const [editor, setEditor] = useState(undefined)
       const [editorError, setEditorError] = useState('')
       const [busyAction, setBusyAction] = useState('')
+      const [errorDetail, setErrorDetail] = useState(undefined)
       const scrollRef = useRef(null)
       const inputRef = useRef(null)
 
@@ -1362,7 +1461,7 @@ window.__ModuleLoader__.load({
                     ),
                   )
                   : visibleMessages.map(message => h(MessageRow, {
-                    key: message.id, t, message, models, onReview: reviewRun,
+                    key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
                   })),
                 agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
                   h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
@@ -1431,6 +1530,7 @@ window.__ModuleLoader__.load({
               ),
             ),
         ),
+        h(ErrorDialog, { t, detail: errorDetail, onClose: () => setErrorDetail(undefined) }),
         editor === undefined ? undefined : h(GroupEditor, {
           t,
           initial: editor.initial,
@@ -1511,6 +1611,31 @@ window.__ModuleLoader__.load({
       .gc-suggestion:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-composer-wrap { position: relative; padding: 10px 18px 16px; }
       .gc-queued { margin: 0 0 5px; padding: 4px 8px; border-radius: 6px; background: color-mix(in srgb, #f59e0b 12%, transparent); color: #b45309; font-size: 11px; }
+      .gc-errors { border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); background: #fffaf3; max-height: 280px; display: flex; flex-direction: column; flex: none; }
+      .gc-errors-head { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 7px 18px; border: 0; background: transparent; color: #b45309; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
+      .gc-errors-toggle { color: #b45309; }
+      .gc-errors-body { overflow: auto; overscroll-behavior: contain; padding: 0 18px 10px; display: flex; flex-direction: column; gap: 7px; }
+      .gc-error-row { border: 1px solid #f3d9b5; border-radius: 8px; background: #fff; padding: 7px 9px; }
+      .gc-error-title { font-size: 11px; font-weight: 650; color: #92400e; margin-bottom: 3px; }
+      .gc-error-detail { font-size: 11px; color: #b45309; overflow-wrap: anywhere; }
+      .gc-error-pre { margin: 5px 0 0; padding: 6px 8px; max-height: 110px; overflow: auto; border-radius: 5px; background: #f8fafc; color: #334155; font-family: var(--dsw-font-family-code, ui-monospace, monospace); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .gc-error-output { color: #7f1d1d; background: #fef2f2; }
+      .gc-error-note { margin: 2px 0 0; color: #92400e; font-size: 10px; line-height: 1.5; }
+      .gc-model-error { margin-top: 4px; padding: 2px 7px; border: 1px solid #fecaca; border-radius: 999px; background: #fef2f2; color: #b91c1c; font: inherit; font-size: 10px; cursor: pointer; }
+      .gc-tool-button { border: 1px solid #fecaca; cursor: pointer; font: inherit; }
+      .gc-modal-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(2, 6, 15, .66); }
+      .gc-modal.gc-error-modal { width: min(720px, 92vw); max-height: 82vh; display: flex; flex-direction: column; border: 1px solid #3a4048; border-radius: 12px; background: #1b1f24; color: #e5e7eb; box-shadow: 0 24px 64px rgba(0,0,0,.45); overflow: hidden; }
+      .gc-error-modal .gc-modal-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #3a4048; background: #15181c; }
+      .gc-error-modal .gc-modal-title { flex: 1; min-width: 0; color: #fbbf24; font-size: 12px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .gc-modal-close { width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: #cbd5e1; font-size: 18px; line-height: 1; cursor: pointer; }
+      .gc-modal-close:hover { background: rgba(148, 163, 184, .16); color: #fff; }
+      .gc-error-modal .gc-modal-body { overflow: auto; padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 8px; color: #dbe3ee; }
+      .gc-error-modal .gc-error-detail { font-size: 11px; color: #fcd34d; overflow-wrap: anywhere; }
+      .gc-error-modal .gc-error-pre { margin: 5px 0 0; padding: 7px 9px; max-height: 160px; overflow: auto; border: 1px solid #333a44; border-radius: 5px; background: #111418; color: #e5e7eb; font-family: var(--dsw-font-family-code, ui-monospace, monospace); font-size: 10px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .gc-error-modal .gc-error-output { color: #fecaca; border-color: #4c2626; background: #241416; }
+      .gc-error-modal .gc-error-block { display: flex; flex-direction: column; gap: 3px; }
+      .gc-error-modal .gc-error-label { color: #94a3b8; font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; }
+      .gc-error-modal .gc-error-note { margin: 2px 0 0; color: #fcd34d; font-size: 10px; line-height: 1.5; }
       .gc-composer { border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #fff); padding: 8px 8px 6px 12px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
       .gc-composer:focus-within { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb); }
       .gc-composer-input { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; line-height: 1.55; min-height: 44px; max-height: 180px; }
@@ -1646,7 +1771,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.3' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.4' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

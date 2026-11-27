@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.6.3** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.6.4** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -16,6 +16,7 @@
 
 - **成员即模型**：1–6 位机器人，各有名字、emoji 头像、人设和 provider/model，可以混用不同厂商的模型。
 - **发送队列**：Agent 或普通 Bot 还在生成时，可以继续输入并发送；消息会在当前执行结束后按顺序自动发出。
+- **错误详情窗**：输入框下方会收集最近的工具/模型错误，展开后可查看失败命令、退出码和 stderr 输出。
 - **流式回复**：模型 token 通过 SSE 实时推到气泡里，不用等整段生成完。
 - **工作区文件工具**：Bot 可以列目录、读文件、写文件、按文本搜索；全部限制在群聊设置的「工作目录」内。
 - **可选命令执行**：打开后 Bot 可以在工作目录运行 PowerShell；默认关闭。
@@ -153,6 +154,7 @@ node --check client.js
 
 - **Members are models**: 1–6 bots, each with a name, emoji avatar, persona, and provider/model. Mix vendors freely.
 - **Message queue**: while an Agent or normal bot is still running, keep typing and sending; queued messages are delivered in order after the current run finishes.
+- **Error details**: a panel below the composer collects recent tool/model failures; expand it to see the failed command, exit code, and stderr output.
 - **Streaming replies**: tokens arrive over SSE and render into the bubble while the model is still generating.
 - **Workspace file tools**: list, read, write, and search files, all scoped to the group's workspace root.
 - **Optional command execution**: bots may run PowerShell in the workspace when explicitly enabled; off by default.

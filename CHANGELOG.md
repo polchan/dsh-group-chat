@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.4
+
+- Add an error-details panel below the composer for recent tool and model failures.
+- Store the failed command, exit code, and output tail for `run_command` failures, and show them in the panel.
+
 ## v0.6.3
 
 - Allow composing and sending while a room is busy; messages are queued and delivered after the current Agent or bot run.

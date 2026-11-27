@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.3).
+ * Host half of the Group chat bundle (v0.6.4).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -218,10 +218,15 @@ function normalizeTool(raw) {
   if (raw === null || typeof raw !== 'object') return undefined
   const name = text(raw.name, 80)
   if (name.length === 0) return undefined
+  const ok = raw.ok !== false
   return {
     name,
-    ok: raw.ok !== false,
+    ok,
     detail: text(raw.detail, 240),
+    ...ok ? {} : {
+      command: text(raw.command, 2000),
+      output: text(raw.output, 4000),
+    },
   }
 }
 
@@ -564,10 +569,13 @@ function runShell(root, command, timeoutSeconds) {
       const exitCode = error !== null && typeof error.code === 'number' ? error.code : error === null ? 0 : 1
       const output = [stdout, stderr].filter(part => part.length > 0).join('\n').trim()
       const text = `exit ${exitCode}${output.length > 0 ? `\n${output}` : ''}`
+      const lastLine = output.split('\n').map(line => line.trim()).filter(line => line.length > 0).pop() ?? ''
       resolveRun({
         text: text.slice(0, MAX_TOOL_OUTPUT),
         isError: exitCode !== 0,
-        detail: `exit ${exitCode}`,
+        detail: `exit ${exitCode}${exitCode !== 0 && lastLine.length > 0 ? ` · ${lastLine.slice(0, 120)}` : ''}`,
+        command: command.slice(0, 2000),
+        output: output.slice(0, 4000),
       })
     })
   })
@@ -795,8 +803,12 @@ async function runBot(ctx, group, bot, signal, fallbackRoot, emit) {
     })
     for (const call of turn.calls) {
       const result = await executeTool(group, fallbackRoot, call)
-      toolsUsed.push({ name: call.name, ok: !result.isError, detail: result.detail })
-      emit({ type: 'tool', tool: call.name, ok: !result.isError, detail: result.detail })
+      const failureInfo = !result.isError ? {} : {
+        ...typeof result.command === 'string' && result.command.length > 0 ? { command: result.command.slice(0, 2000) } : {},
+        ...typeof result.output === 'string' && result.output.length > 0 ? { output: result.output.slice(0, 4000) } : {},
+      }
+      toolsUsed.push({ name: call.name, ok: !result.isError, detail: result.detail, ...failureInfo })
+      emit({ type: 'tool', tool: call.name, ok: !result.isError, detail: result.detail, ...failureInfo })
       messages.push({
         role: 'tool',
         id: randomUUID(),
@@ -1151,7 +1163,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.3',
+        version: '0.6.4',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
