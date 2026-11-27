@@ -49,6 +49,12 @@ window.__ModuleLoader__.load({
       system: '系统',
       send: '发送',
       errors: '报错详情',
+      copy: '复制',
+      copied: '已复制',
+      copyFailed: '复制失败，请手动选择文本。',
+      fork: '分叉',
+      forking: '分叉中…',
+      forkHint: '从这条消息复制群历史，创建一个新群',
       errorTool: '工具',
       errorModel: '模型',
       errorCommand: '命令',
@@ -146,6 +152,12 @@ window.__ModuleLoader__.load({
       system: 'System',
       send: 'Send',
       errors: 'Error details',
+      copy: 'Copy',
+      copied: 'Copied',
+      copyFailed: 'Copy failed; select the text manually.',
+      fork: 'Fork',
+      forking: 'Forking…',
+      forkHint: 'Copy the room history up to this message into a new room',
       errorTool: 'Tool',
       errorModel: 'Model',
       errorCommand: 'Command',
@@ -224,6 +236,31 @@ window.__ModuleLoader__.load({
       return payload
     }
 
+    /** Copy text with a fallback for hosts without the async clipboard API. */
+    async function copyToClipboard(value) {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value)
+          return true
+        }
+      } catch {
+        // Fall through to the textarea fallback.
+      }
+      try {
+        const area = document.createElement('textarea')
+        area.value = value
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(area)
+        return ok
+      } catch {
+        return false
+      }
+    }
+
     /** Format one ISO timestamp for the transcript. */
     function clock(iso) {
       const date = new Date(iso)
@@ -297,6 +334,9 @@ window.__ModuleLoader__.load({
       if (name === 'trash') return h('svg', common, h('path', { d: 'M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v5M14 11v5' }))
       if (name === 'close') return h('svg', common, h('path', { d: 'M6 6l12 12M18 6L6 18' }))
       if (name === 'chat') return h('svg', common, h('path', { d: 'M21 12a8 8 0 01-8 8H5l-2 2V12a8 8 0 018-8h2a8 8 0 018 8z' }), h('path', { d: 'M8 11h8M8 15h5' }))
+      if (name === 'copy') return h('svg', common, h('rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }), h('path', { d: 'M5 15V5a2 2 0 012-2h10' }))
+      if (name === 'check') return h('svg', common, h('path', { d: 'M5 12l4 4L19 6' }))
+      if (name === 'branch') return h('svg', common, h('circle', { cx: 6, cy: 5, r: 2 }), h('circle', { cx: 6, cy: 19, r: 2 }), h('circle', { cx: 18, cy: 7, r: 2 }), h('path', { d: 'M6 7v10M18 9v3a4 4 0 01-4 4H8' }))
       if (name === 'users') return h('svg', common, h('circle', { cx: 9, cy: 8, r: 3 }), h('path', { d: 'M3 20c0-3 2.7-5 6-5s6 2 6 5M16 6a3 3 0 010 6M18 20c0-2-.6-3.5-1.8-4.6' }))
       if (name === 'spark') return h('svg', common, h('path', { d: 'M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z' }), h('path', { d: 'M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z' }))
       return h('svg', common)
@@ -858,7 +898,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Collapsible execution-log card with its own scroll area. */
-    function LogCard({ t, message, onReview }) {
+    function LogCard({ t, message, onReview, onCopy, onFork, copied, forking }) {
       const [open, setOpen] = useState(message.status === 'running')
       const [manuallyToggled, setManuallyToggled] = useState(false)
       const bodyRef = useRef(null)
@@ -906,16 +946,41 @@ window.__ModuleLoader__.load({
             ? h(React.Fragment, {}, message.stream, h('span', { className: 'gc-caret', 'aria-hidden': true }))
             : (message.text ?? '').length > 0 ? undefined : t('agentRunning'),
         ) : undefined,
+        h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
+      )
+    }
+
+    /** Copy/fork controls shown under every message. */
+    function MessageActions({ t, message, copied, forking, onCopy, onFork }) {
+      return h('div', { className: 'gc-msg-actions' },
+        h('button', {
+          type: 'button',
+          className: 'gc-msg-action',
+          title: copied ? t('copied') : t('copy'),
+          'aria-label': copied ? t('copied') : t('copy'),
+          onClick: () => { void onCopy(message) },
+        }, h(Glyph, { name: copied ? 'check' : 'copy', size: 14 })),
+        h('button', {
+          type: 'button',
+          className: 'gc-msg-action',
+          title: forking ? t('forking') : t('forkHint'),
+          'aria-label': forking ? t('forking') : t('fork'),
+          disabled: forking,
+          onClick: () => { void onFork(message) },
+        }, h(Glyph, { name: 'branch', size: 14 })),
       )
     }
 
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview, onError }) {
+    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking }) {
       if (message.agentLog === true || message.role === 'log') {
-        return h(LogCard, { t, message, onReview })
+        return h(LogCard, { t, message, onReview, onCopy, onFork, copied, forking })
       }
       if (message.role === 'system') {
-        return h('div', { className: 'gc-system' }, h('span', {}, message.text))
+        return h('div', { className: 'gc-system-wrap' },
+          h('div', { className: 'gc-system' }, h('span', {}, message.text)),
+          h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
+        )
       }
       const mine = message.role === 'user'
       const streaming = message.streaming === true
@@ -976,6 +1041,7 @@ window.__ModuleLoader__.load({
               }),
             }, `⚠ ${t('modelError')}`)
             : undefined,
+          h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
         ),
       )
     }
@@ -994,6 +1060,8 @@ window.__ModuleLoader__.load({
       const [mentionIndex, setMentionIndex] = useState(0)
       const [draft, setDraft] = useState('')
       const [queued, setQueued] = useState([])
+      const [copiedId, setCopiedId] = useState('')
+      const [forkingId, setForkingId] = useState('')
       const [editor, setEditor] = useState(undefined)
       const [editorError, setEditorError] = useState('')
       const [busyAction, setBusyAction] = useState('')
@@ -1185,6 +1253,35 @@ window.__ModuleLoader__.load({
         setQueued(current => current.slice(1))
         void deliver(target, next.text, next.mentions, false)
       }, [sending, agentPending.length, queued, data])
+
+      /** Copy one message (including a live Agent stream) to the clipboard. */
+      const copyMessage = async message => {
+        const content = `${message.text ?? ''}${(message.stream ?? '').length > 0 ? `\n${message.stream}` : ''}`
+        if (content.length === 0) return
+        const ok = await copyToClipboard(content)
+        if (!ok) {
+          setError(t('copyFailed'))
+          return
+        }
+        setCopiedId(message.id)
+        setTimeout(() => setCopiedId(current => current === message.id ? '' : current), 1600)
+      }
+
+      /** Branch a new room from the history up to this message. */
+      const forkMessage = async message => {
+        if (group === undefined || forkingId !== '') return
+        setForkingId(message.id)
+        setError('')
+        try {
+          const payload = await api({ action: 'fork-group', groupId: group.id, messageId: message.id })
+          setData(payload)
+          setSelectedId(payload.groupId)
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setForkingId('')
+        }
+      }
 
       const stop = async () => {
         if (group === undefined) return
@@ -1462,11 +1559,13 @@ window.__ModuleLoader__.load({
                   )
                   : visibleMessages.map(message => h(MessageRow, {
                     key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
+                    onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
                   })),
                 agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
                   h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
                   agentLogs.map(log => h(MessageRow, {
                     key: log.id, t, message: log, models, onReview: reviewRun,
+                    onCopy: copyMessage, onFork: forkMessage, copied: copiedId === log.id, forking: forkingId === log.id,
                   })),
                 ) : undefined,
                 sending && sendingGroupId === group.id ? h('div', { className: 'gc-typing' },
@@ -1602,9 +1701,18 @@ window.__ModuleLoader__.load({
       .gc-msg-model { font-size: 10px; color: var(--dsw-alias-label-tertiary, #9aa0a8); }
       .gc-msg-time { font-size: 10px; color: var(--dsw-alias-label-caption, #a8adb5); }
       .gc-bubble { padding: 9px 12px; border-radius: 12px; border-top-left-radius: 3px; background: var(--dsw-alias-card-fill, #f4f5f7); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
-      .gc-msg-mine .gc-bubble { border-top-left-radius: 12px; border-top-right-radius: 3px; background: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-label-primary-foreground, #fff); }
+      .gc-msg-mine .gc-bubble { border-top-left-radius: 12px; border-top-right-radius: 3px; }
       .gc-bubble-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 10%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 30%, transparent); }
       .gc-system { align-self: center; max-width: 80%; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; text-align: center; }
+      .gc-system-wrap { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+      .gc-msg-actions { display: flex; align-items: center; gap: 2px; margin-top: 2px; opacity: 0; transition: opacity .12s ease; }
+      .gc-msg:hover .gc-msg-actions, .gc-msg:focus-within .gc-msg-actions, .gc-system-wrap:hover .gc-msg-actions, .gc-log:hover .gc-msg-actions { opacity: 1; }
+      .gc-msg-mine .gc-msg-actions { justify-content: flex-end; }
+      .gc-msg-action { width: 24px; height: 22px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-tertiary, #8a8f98); font: inherit; cursor: pointer; }
+      .gc-msg-action:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-msg-action:disabled { cursor: default; opacity: .5; }
+      .gc-log .gc-msg-actions { padding: 0 10px 6px; margin-top: 0; opacity: .55; }
+      .gc-log:hover .gc-msg-actions { opacity: 1; }
       .gc-chat-empty { margin: auto; text-align: center; color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; }
       .gc-suggestions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
       .gc-suggestion { padding: 4px 9px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); font: inherit; font-size: 11px; cursor: pointer; }
@@ -1771,7 +1879,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.4' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.5' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

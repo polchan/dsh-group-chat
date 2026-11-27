@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-group-chat",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "type": "module",
   "description": "Multi-model bot group chats for DeepSeek Harness, with streaming, file tools, bot discussions, real DSH Agent members, and in-room execution logs",

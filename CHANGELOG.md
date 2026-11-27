@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.5
+
+- Add Copy and Fork controls under every room message (including system messages and Agent execution logs).
+- Fork creates a new room up to the selected message, keeps the member configuration, clears later messages, and resets Agent sessions so the branch is independent.
+
 ## v0.6.4
 
 - Add an error-details panel below the composer for recent tool and model failures.

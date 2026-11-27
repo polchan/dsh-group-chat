@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.4).
+ * Host half of the Group chat bundle (v0.6.5).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -425,6 +425,17 @@ function publicState(state) {
 /** Pick one of the room's bots as the lead. */
 function leadOf(group) {
   return group.members.find(member => member.isLead) ?? group.members[0]
+}
+
+/** Pick a unique room name for a fork. */
+function forkName(base, groups) {
+  const stem = `${base.slice(0, 50)} · 分叉`
+  if (!groups.some(group => group.name === stem)) return stem
+  for (let index = 2; index < 100; index += 1) {
+    const candidate = `${base.slice(0, 44)} · 分叉 ${index}`
+    if (!groups.some(group => group.name === candidate)) return candidate
+  }
+  return `${base.slice(0, 50)} · 分叉 ${Date.now()}`
 }
 
 /** Resolve the members explicitly @mentioned in one message, longest names first. */
@@ -1163,7 +1174,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.4',
+        version: '0.6.5',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1194,6 +1205,49 @@ export function apply(ctx) {
       state.groups[index] = updated
       persist()
       return { ok: true, state: publicState(state), groupId: updated.id, models: knownCatalog() }
+    }
+    if (action === 'fork-group') {
+      const source = requireGroup(text(payload.groupId, 80))
+      if (running.has(source.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能分叉。')
+      for (const pending of agentPending.values()) {
+        if (pending.groupId === source.id) throw new ApiError(409, '这个群的 Agent 还在执行，暂时不能分叉。')
+      }
+      const messageId = text(payload.messageId, 100)
+      const index = source.messages.findIndex(message => message.id === messageId)
+      if (index < 0) throw new ApiError(404, '消息不存在。')
+      const memberIds = new Map()
+      const members = source.members.map(member => {
+        const id = randomUUID()
+        memberIds.set(member.id, id)
+        return { ...member, id, sessionId: '' }
+      })
+      const messages = source.messages.slice(0, index + 1).map(message => {
+        const { memberId, ...rest } = message
+        return {
+          ...rest,
+          id: randomUUID(),
+          ...memberId !== undefined && memberIds.has(memberId) ? { memberId: memberIds.get(memberId) } : {},
+          ...message.agentLog === true && message.status === 'running' ? { status: 'error', stream: '' } : {},
+        }
+      })
+      const now = new Date().toISOString()
+      const group = {
+        id: randomUUID(),
+        name: forkName(source.name, state.groups),
+        mode: source.mode,
+        workspace: source.workspace,
+        toolsEnabled: source.toolsEnabled,
+        allowShell: source.allowShell,
+        botMentions: source.botMentions,
+        maxBotTurns: source.maxBotTurns,
+        members,
+        messages,
+        createdAt: now,
+        updatedAt: now,
+      }
+      state.groups.push(group)
+      persist()
+      return { ok: true, state: publicState(state), groupId: group.id, models: knownCatalog() }
     }
     if (action === 'delete') {
       const group = requireGroup(text(payload.groupId, 80))
