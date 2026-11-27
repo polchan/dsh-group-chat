@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.5.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.6.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -20,7 +20,7 @@
 - **可选命令执行**：打开后 Bot 可以在工作目录运行 PowerShell；默认关闭。
 - **三种回复方式**：主管回复、全员回复、仅 `@` 回复；消息里 `@` 到的成员优先接话。
 - **机器人互相 @**：机器人回复里 `@` 另一位成员时，对方会自动接话；可设置连续回复上限（1–8，默认 3）。
-- **Agent 成员**：把某位成员勾选为「作为 Agent 运行」，它会绑定一个真实 DSH 会话，拥有当前 profile 的工具、MCP、子代理和命令能力；会话会出现在侧边栏。
+- **Agent 成员**：把某位成员勾选为「作为 Agent 运行」，它会绑定一个真实 DSH 会话，拥有当前 profile 的工具、MCP、子代理和命令能力；会话在回合结束后自动归档，不长期占用工作区。
 - **群内执行过程**：Agent 的工具调用和结果会实时写入群聊里的「执行过程」卡片；普通 Bot 的上下文包含这段日志，可以立即审查。
 - **停止生成**：随时中断当前这一轮讨论。
 - **本地持久化**：群聊、成员、消息和工具调用记录保存在本机。
@@ -80,19 +80,19 @@
 普通成员走插件内的轻量模型；勾选「作为 Agent 运行」的成员走真实 DSH 会话。
 
 1. 在成员编辑里勾选 Agent 并保存（只记录标记，不立即建会话）。
-2. 该成员第一次发言时，插件在群聊工作区创建一个真实 DSH 会话，按成员模型选择模型，并把它绑定到成员。
-3. 会话出现在工作区侧边栏；群聊把当前上下文和任务作为 prompt 送进去。
-4. Agent 使用当前 profile 的真实工具、MCP、子代理和命令执行任务。
-5. 回复与工具标签回传到群聊；同一个会话持续复用，后续消息继续进入这个会话。
+2. 该成员第一次发言时，插件按成员模型创建一个真实 DSH 会话，并把它绑定到成员；会话不附着到工作区，创建后立即归档。
+3. 群聊把当前上下文和任务作为 prompt 送进会话；回合开始前自动取消归档，结束后再归档，因此不会长期占用工作区侧边栏。
+4. Agent 使用真实工具、MCP、子代理和命令执行任务；输出在群聊执行记录卡片里逐字流式显示。
+5. 最终的完整回复、工具步骤和结果回传到群聊；同一个会话持续复用，后续消息继续进入这个会话。
 6. 每轮执行会生成一张「执行过程」卡片，包含工具调用/结果；这些卡片集中在消息列表下方的「AGENT 执行记录」区域，避免和普通消息混淆。点卡片上的「请群友检查」会把审查请求填入输入框，发给普通 Bot。
 
 **权限**：当前 profile 的会话默认是 `danger-full-access` / 自动批准，Agent 成员会直接写文件、执行命令，不再逐次询问。请只在你信任的工作区启用 Agent 成员。
 
 **限制**：
 
-- Agent 成员的回复是**最终消息非流式**回传，工具标签是回合内工具名汇总；逐字流式只适用于普通成员。
+- Agent 成员的输出在执行记录卡片里逐字流式显示；最终完整回复作为群消息回传，工具标签是回合内工具名汇总。
 - Agent 成员与普通成员之间的互相 `@` 连锁暂时不会自动路由。
-- 删除成员或群聊不会删除已创建的 DSH 会话，需要你在侧边栏手动清理。
+- 删除成员或群聊不会删除已创建的 DSH 会话；这些会话通常处于归档状态，可在归档列表中手动清理。
 - 选择成员模型会同时更新 DSH 的默认模型设置（DSH 的 `selectModel` 行为）。
 
 ### 数据与接口
@@ -100,11 +100,11 @@
 - 状态文件：`$DSH_HOME/group-chat/state.json`（默认 `~/.dsh/group-chat/state.json`）。
 - 不保存 API Key；使用 DSH「设置 → 模型」里已配置的模型和凭据。
 - 接口：`POST /group-chat/api`（操作）、`GET /group-chat/events`（SSE）。
-- 浏览器请求要求同源并通过 DSH 连接认证；跨站请求会被拒绝，`text/plain` 简单请求也会被拒绝。没有浏览器标记的本地进程请求不做同源检查。
+- 浏览器请求要求同源并通过 DSH 连接认证；跨站请求、`text/plain` 简单请求和无认证请求都会被拒绝。所有接口（包括本地脚本）现在都必须携带 DSH 连接认证。
 
 ### 边界
 
-- 普通群聊 Bot 是「带本插件工具的模型调用」，不是完整 DSH Agent；勾选「作为 Agent 运行」的成员才是真实 DSH 会话，拥有当前 profile 的完整工具、MCP、子代理和命令能力，但回复非流式、会话需手动清理。
+- 普通群聊 Bot 是「带本插件工具的模型调用」，不是完整 DSH Agent；勾选「作为 Agent 运行」的成员才是真实 DSH 会话，拥有当前 profile 的完整工具、MCP、子代理和命令能力；Agent 输出在群聊执行记录里流式显示，会话在空闲时自动归档。
 - 目前面向 Web GUI；Electron 以 `file://` 加载时不应直接使用这些相对路径接口。
 - 一条用户消息最多保留 400 条消息；每次回复最多携带最近约 80 条 / 18,000 字上下文。
 - 回复非逐字持久化：流式内容在浏览器里实时显示，最终以完整消息落盘。
@@ -156,7 +156,7 @@ node --check client.js
 - **Optional command execution**: bots may run PowerShell in the workspace when explicitly enabled; off by default.
 - **Three reply modes**: lead bot, everyone, or mentions only. A mentioned member always gets priority.
 - **Bot-to-bot @**: when a bot @mentions another member, that member continues the discussion, bounded by a reply cap (1–8, default 3).
-- **Agent members**: mark a member as **Run as Agent**; it binds a real DSH session with the profile's tools, MCP, subagents, and commands, and that session appears in the sidebar.
+- **Agent members**: mark a member as **Run as Agent**; it binds a real DSH session with the profile's tools, MCP, subagents, and commands. The session is archived after each turn, so it does not occupy the workspace sidebar.
 - **In-room execution log**: the Agent's tool calls and results stream into an execution card in the room. Normal bots receive that log in their context and can review it immediately.
 - **Stop**: interrupt the current discussion at any time.
 - **Local persistence**: rooms, members, messages, and tool calls stay on this machine.
@@ -216,19 +216,19 @@ A mentioned member always takes the message regardless of mode. A bot that @ment
 Normal members use the plugin's lightweight model calls; a member marked **Run as Agent** uses a real DSH session.
 
 1. Toggle **Run as Agent** in the member editor and save (the flag alone creates no session yet).
-2. On that member's first turn, the plugin creates a real DSH session in the room workspace, selects the member's model, and binds it to the member.
-3. The session appears in the workspace sidebar. The room sends the current context and task as its prompt.
-4. The Agent uses the profile's real tools, MCP servers, subagents, and command execution.
-5. Replies and tool tags flow back into the room. The same session is reused for later messages.
+2. On that member's first turn, the plugin creates a real DSH session with the member's model and binds it; the session is not attached to the workspace and is archived immediately.
+3. The room sends the current context and task as its prompt. The session is unarchived before the turn and archived after it, so it does not stay in the workspace sidebar.
+4. The Agent uses the real tools, MCP servers, subagents, and commands; its output streams token by token into the room's execution-log card.
+5. The final reply, tool steps, and results flow back into the room. The same session is reused for later messages.
 6. Each run creates an execution-log card with tool calls/results. Cards are grouped in an **Agent execution log** section below the message list. **Ask the room to review** fills the composer with a review request for the normal bots.
 
 **Permissions**: this profile's sessions default to `danger-full-access` / automatic approval, so Agent members can write files and run commands without per-action prompts. Only enable Agent members in a workspace you trust.
 
 **Limits**:
 
-- Agent replies are delivered as **final messages, not token streams**; tool tags are a per-turn summary of tool names. Only normal members stream token by token.
+- Agent output streams token by token inside the execution-log card; the final reply is also posted as a room message, and tool tags summarize the tools used in the turn.
 - Bot-to-bot `@` routing between Agent and normal members is not automatic yet.
-- Deleting a member or room does not delete the created DSH sessions; remove them from the sidebar manually.
+- Deleting a member or room does not delete the created DSH sessions; they are usually archived and can be cleaned up from the archived list.
 - Selecting a member model also updates DSH's default model setting (DSH `selectModel` behavior).
 
 ### Data and endpoints
@@ -236,11 +236,11 @@ Normal members use the plugin's lightweight model calls; a member marked **Run a
 - State file: `$DSH_HOME/group-chat/state.json` (default `~/.dsh/group-chat/state.json`).
 - No API keys are stored; the plugin uses models and credentials already configured under **Settings → Models**.
 - Endpoints: `POST /group-chat/api` for actions, `GET /group-chat/events` for SSE.
-- Browser requests must be same-origin and pass the DSH connection authentication. Cross-site requests are rejected, as are `text/plain` simple requests. Local non-browser requests without browser markers are not subject to the origin check.
+- Browser requests must be same-origin and pass the DSH connection authentication. Cross-site requests, `text/plain` simple requests, and unauthenticated requests are rejected. Every endpoint now requires DSH connection authentication, including local scripts.
 
 ### Limits
 
-- Normal room bots are **model calls with this plugin's tools**, not full DSH agents. A member marked **Run as Agent** *is* a real DSH session with the profile's tools, MCP, subagents, and commands, but its replies are non-streaming and its session needs manual cleanup.
+- Normal room bots are **model calls with this plugin's tools**, not full DSH agents. A member marked **Run as Agent** *is* a real DSH session with the profile's tools, MCP, subagents, and commands; its output streams into the room's execution log, and the session is archived while idle.
 - The UI targets the Web GUI. A `file://` Electron load should not use these relative endpoints directly.
 - Up to 400 messages retained per room; each request carries roughly the latest 80 messages / 18,000 characters.
 - Streaming is browser-live; the durable message is written only when the turn finishes.

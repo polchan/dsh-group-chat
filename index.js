@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.5.1).
+ * Host half of the Group chat bundle (v0.6.1).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -240,6 +240,7 @@ function normalizeMessage(raw, memberById) {
       color: member.color,
     },
     text: agentLog && !body.startsWith('⚙️ Agent') ? `⚙️ Agent 执行过程\n${body}` : body,
+    ...agentLog ? { stream: text(raw.stream, 4000) } : {},
     at: text(raw.at, 40) || new Date().toISOString(),
     ...tools.length === 0 ? {} : { tools },
     ...agentLog ? { agentLog: true } : {},
@@ -948,6 +949,12 @@ export function apply(ctx) {
     if (replyText.length === 0) return
     const id = text(event.data?.message?.id, 100) || randomUUID()
     if (owner.group.messages.some(message => message.id === id)) return
+    const log = owner.group.messages.find(candidate => candidate.id === pending.logId)
+    if (log !== undefined) {
+      log.stream = ''
+      log.text = `${log.text}${log.text.length > 0 ? '\n' : ''}💬 ${replyText.slice(0, 800)}`.slice(-12_000)
+      broadcast({ type: 'agent-log', groupId: owner.group.id, message: log })
+    }
     const message = {
       id,
       role: 'bot',
@@ -980,12 +987,17 @@ export function apply(ctx) {
       const message = owner.group.messages.find(candidate => candidate.id === pending.logId)
       if (message !== undefined) {
         message.status = note === 'error' ? 'error' : 'done'
-        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note === 'error' ? '⚠ 执行中断或失败' : '✓ 执行完成'}`
+        message.stream = ''
+        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note === 'error' ? '⚠ 执行中断或失败' : '✓ 执行完成'}`.slice(-12_000)
         owner.group.updatedAt = new Date().toISOString()
         persist()
         broadcast({ type: 'agent-log', groupId: owner.group.id, message })
       }
       broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id })
+      const registry = ctx.get('workspaceRegistry')
+      if (typeof registry?.archiveSession === 'function') {
+        void registry.archiveSession(sessionId).catch(() => {})
+      }
     }
   }
 
@@ -1129,7 +1141,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.5.1',
+        version: '0.6.1',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1211,6 +1223,7 @@ export function apply(ctx) {
         emoji: '⚙️',
         color: member.color,
         text: '',
+        stream: '',
         status: 'running',
         at: new Date().toISOString(),
       }
@@ -1266,13 +1279,11 @@ export function apply(ctx) {
     if (site === 'cross-site' || site === 'same-site') {
       return { status: 403, message: '跨站请求被拒绝。' }
     }
-    if (typeof origin === 'string' || typeof site === 'string') {
-      const connection = ctx.get('connection')
-      const rejection = typeof connection?.requestRejection === 'function'
-        ? connection.requestRejection({ headers: req.headers })
-        : undefined
-      if (rejection !== undefined) return { status: rejection, message: '请求未通过连接认证。' }
-    }
+    const connection = ctx.get('connection')
+    const rejection = typeof connection?.requestRejection === 'function'
+      ? connection.requestRejection({ headers: req.headers })
+      : undefined
+    if (rejection !== undefined) return { status: rejection, message: '请求未通过连接认证。' }
     return undefined
   }
 
@@ -1377,6 +1388,27 @@ export function apply(ctx) {
     }
     subscribers.clear()
   }, 'group-chat: abort generations on unload')
+  ctx.effect(() => ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    const sessionId = String(agent?.session?.id ?? '')
+    const pending = agentPending.get(sessionId)
+    if (pending === undefined) return
+    const owner = agentOwner(sessionId)
+    const log = owner?.group.messages.find(candidate => candidate.id === pending.logId)
+    if (owner === undefined || log === undefined) return
+    if (frame.type === 'start') {
+      log.stream = ''
+      broadcast({ type: 'agent-log', groupId: owner.group.id, message: log })
+      return
+    }
+    if (frame.type !== 'chunk' || frame.chunk.type !== 'text-delta') return
+    log.stream = `${log.stream}${frame.chunk.text}`.slice(-4000)
+    broadcast({
+      type: 'agent-stream',
+      groupId: owner.group.id,
+      messageId: log.id,
+      text: frame.chunk.text,
+    })
+  }), 'group-chat: live agent stream')
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     const sessionId = String(session.id)
     if (!agentPending.has(sessionId)) return

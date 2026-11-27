@@ -299,6 +299,14 @@ window.__ModuleLoader__.load({
       const groups = data.state.groups.map(group => {
         if (group.id !== event.groupId) return group
         const messages = Array.isArray(group.messages) ? group.messages : []
+        if (event.type === 'agent-stream' && event.messageId !== undefined) {
+          const index = messages.findIndex(message => message.id === event.messageId)
+          if (index < 0) return group
+          changed = true
+          const target = messages[index]
+          const next = { ...target, stream: `${target.stream ?? ''}${event.text ?? ''}`.slice(-4000) }
+          return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
+        }
         if (event.type === 'agent-log' && event.message !== undefined) {
           const index = messages.findIndex(message => message.id === event.message.id)
           changed = true
@@ -747,24 +755,62 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Collapsible execution-log card with its own scroll area. */
+    function LogCard({ t, message, onReview }) {
+      const [open, setOpen] = useState(message.status === 'running')
+      const [manuallyToggled, setManuallyToggled] = useState(false)
+      const bodyRef = useRef(null)
+      useEffect(() => {
+        if (message.status === 'running' && !manuallyToggled) setOpen(true)
+      }, [message.status, manuallyToggled])
+      useEffect(() => {
+        if (!open) return
+        const element = bodyRef.current
+        if (element !== null) element.scrollTop = element.scrollHeight
+      }, [open, message.text, message.stream])
+      const toggle = () => {
+        setManuallyToggled(true)
+        setOpen(current => !current)
+      }
+      return h('section', { className: message.status === 'error' ? 'gc-log gc-log-error' : 'gc-log' },
+        h('div', {
+          className: 'gc-log-head',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': open,
+          onClick: toggle,
+          onKeyDown: event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              toggle()
+            }
+          },
+        },
+          h('span', { className: 'gc-log-badge' }, '⚙️ Agent'),
+          h('strong', { className: 'gc-log-title', title: message.name }, message.name),
+          message.status === 'running'
+            ? h('span', { className: 'gc-log-status' }, t('agentRunning'))
+            : h('span', { className: 'gc-log-status' }, message.status === 'error' ? t('toolFailed') : 'done'),
+          onReview === undefined ? undefined : h('button', {
+            type: 'button',
+            className: 'gc-link gc-review-link',
+            onClick: event => { event.stopPropagation(); onReview(message) },
+          }, t('review')),
+          h('span', { className: 'gc-log-toggle', 'aria-hidden': true }, open ? '▾' : '▸'),
+        ),
+        open ? h('pre', { className: 'gc-log-body', ref: bodyRef },
+          (message.text ?? '').length > 0 ? `${message.text}\n` : '',
+          (message.stream ?? '').length > 0
+            ? h(React.Fragment, {}, message.stream, h('span', { className: 'gc-caret', 'aria-hidden': true }))
+            : (message.text ?? '').length > 0 ? undefined : t('agentRunning'),
+        ) : undefined,
+      )
+    }
+
     /** One transcript row. */
     function MessageRow({ t, message, models, onReview }) {
       if (message.agentLog === true || message.role === 'log') {
-        return h('section', { className: message.status === 'error' ? 'gc-log gc-log-error' : 'gc-log' },
-          h('div', { className: 'gc-log-head' },
-            h('span', { className: 'gc-log-badge' }, '⚙️ Agent'),
-            h('strong', { className: 'gc-log-title' }, message.name),
-            message.status === 'running'
-              ? h('span', { className: 'gc-log-status' }, t('agentRunning'))
-              : h('span', { className: 'gc-log-status' }, message.status === 'error' ? t('toolFailed') : 'done'),
-            onReview === undefined ? undefined : h('button', {
-              type: 'button',
-              className: 'gc-link gc-review-link',
-              onClick: () => onReview(message),
-            }, t('review')),
-          ),
-          h('pre', { className: 'gc-log-body' }, (message.text ?? '').length > 0 ? message.text : t('agentRunning')),
-        )
+        return h(LogCard, { t, message, onReview })
       }
       if (message.role === 'system') {
         return h('div', { className: 'gc-system' }, h('span', {}, message.text))
@@ -878,7 +924,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const element = scrollRef.current
         if (element !== null) element.scrollTop = element.scrollHeight
-      }, [group?.messages.length, sending, selectedId])
+      }, [group?.messages.length, group?.messages[group.messages.length - 1]?.stream?.length, sending, selectedId])
 
       useEffect(() => {
         setDraft('')
@@ -1490,12 +1536,14 @@ window.__ModuleLoader__.load({
       .gc-log-stack { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l2, #d8dbe0); }
       .gc-log-stack-head { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-log-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 35%, transparent); }
-      .gc-log-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 11px; }
+      .gc-log-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 11px; cursor: pointer; user-select: none; }
+      .gc-log-head:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, #2563eb); outline-offset: -2px; }
       .gc-log-badge { padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, #8b5cf6 13%, transparent); color: #7c3aed; font-size: 10px; font-weight: 600; }
-      .gc-log-title { font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); }
-      .gc-log-status { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
-      .gc-review-link { margin-left: 6px; font-size: 10px; color: var(--dsw-alias-state-business-primary, #2563eb); }
-      .gc-log-body { margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary, #5b6068); font-family: var(--dsw-font-family-code, ui-monospace, monospace); }
+      .gc-log-title { font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .gc-log-status { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-tertiary, #8a8f98); white-space: nowrap; }
+      .gc-review-link { flex: none; font-size: 10px; color: var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-log-toggle { color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; width: 14px; text-align: center; flex: none; }
+      .gc-log-body { margin: 0; padding: 8px 10px; max-height: 260px; overflow: auto; overscroll-behavior: contain; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary, #5b6068); font-family: var(--dsw-font-family-code, ui-monospace, monospace); }
       .gc-section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
       .gc-section-title { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-member-card { display: flex; flex-direction: column; gap: 8px; padding: 11px; border: 1px solid var(--dsw-alias-border-l1, #e5e7eb); border-radius: 10px; background: var(--dsw-alias-card-fill, #fafbfc); }
@@ -1530,22 +1578,11 @@ window.__ModuleLoader__.load({
         const t = ctx.locale.bind(NS)
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.5.1' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.1' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
-          let workspaceId
-          if (group.workspace) {
-            const workspace = ctx.workspaces.list.getSnapshot().items.find(candidate => candidate.path === group.workspace)
-            workspaceId = workspace?.workspaceId
-            if (workspaceId === undefined) {
-              const created = await ctx.workspaces.create({ path: group.workspace })
-              workspaceId = created.workspaceId
-            }
-          }
-          const sessionId = await ctx.sessions.create(workspaceId !== undefined
-            ? { workspaceId }
-            : group.workspace ? { cwd: group.workspace } : {})
+          const sessionId = await ctx.sessions.create(group.workspace ? { cwd: group.workspace } : {})
           if (member.provider && member.model) {
             try {
               await ctx.remote.session.selectModel({
@@ -1558,6 +1595,11 @@ window.__ModuleLoader__.load({
             }
           }
           const payload = await api({ action: 'bind-agent-session', groupId: group.id, memberId: member.id, sessionId })
+          try {
+            await ctx.workspaces.archiveSession(sessionId)
+          } catch {
+            // The next turn still unarchives explicitly.
+          }
           return { sessionId, payload }
         }
         /** Ask one bound Agent session to run a group turn. */

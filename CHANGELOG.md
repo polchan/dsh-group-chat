@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.1
+
+- Collapse/expand execution-log cards; expanded content scrolls inside a fixed-height area.
+- Better reading experience for long Agent runs without affecting the room transcript.
+
+## v0.6.0
+
+- Stream Agent output token by token into the room's execution-log card.
+- Create Agent sessions without workspace attachment and archive them after each turn, so they no longer occupy the workspace sidebar.
+- Require DSH connection authentication for every API request, including local scripts; unauthenticated requests return 401.
+
 ## v0.5.1
 
 - Render Agent execution logs in a dedicated **Agent execution log** section below the room messages, independent of the normal message renderer.
