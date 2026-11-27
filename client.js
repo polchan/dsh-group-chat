@@ -71,6 +71,10 @@ window.__ModuleLoader__.load({
       advanced: '工具与讨论',
       workspace: '工作目录',
       workspaceHint: 'Bot 读写文件的根目录（绝对路径）。留空则使用当前工作区。',
+      chooseWorkspace: '选择目录',
+      workspaceClear: '清除',
+      workspaceEmpty: '未选择，使用当前工作区',
+      workspacePicking: '正在打开目录选择器…',
       toolsEnabled: '允许文件工具',
       toolsEnabledHint: '开放工作目录内的读、写、列目录和搜索能力。',
       allowShell: '允许执行命令',
@@ -155,6 +159,10 @@ window.__ModuleLoader__.load({
       advanced: 'Tools & discussion',
       workspace: 'Workspace',
       workspaceHint: 'Absolute root the bots may read and write. Empty uses the current workspace.',
+      chooseWorkspace: 'Choose folder',
+      workspaceClear: 'Clear',
+      workspaceEmpty: 'No folder selected; using the current workspace',
+      workspacePicking: 'Opening the folder picker…',
       toolsEnabled: 'Allow file tools',
       toolsEnabledHint: 'Read, write, list and search files inside the workspace.',
       allowShell: 'Allow command execution',
@@ -546,10 +554,11 @@ window.__ModuleLoader__.load({
     }
 
     /** Editor for creating or updating one room. */
-    function GroupEditor({ t, initial, models, defaultRoot = '', busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
+    function GroupEditor({ t, initial, models, defaultRoot = '', pickDirectory, busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
       const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(initial)))
       const [error, setError] = useState('')
       const [saving, setSaving] = useState(false)
+      const [picking, setPicking] = useState(false)
       const editing = initial.id !== undefined
       const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
       const close = () => {
@@ -688,14 +697,40 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gc-section-head' },
             h('span', { className: 'gc-section-title' }, t('advanced')),
           ),
-          h('label', { className: 'gc-field' },
+          h('div', { className: 'gc-field' },
             h('span', { className: 'gc-label' }, t('workspace')),
-            h('input', {
-              className: 'gc-input',
-              value: draft.workspace ?? '',
-              placeholder: defaultRoot,
-              onChange: event => update({ workspace: event.target.value }),
-            }),
+            h('div', { className: 'gc-workspace-row' },
+              h('input', {
+                className: 'gc-input',
+                value: draft.workspace ?? '',
+                placeholder: defaultRoot || t('workspaceEmpty'),
+                readOnly: true,
+                title: draft.workspace ?? defaultRoot,
+              }),
+              pickDirectory === undefined ? undefined : h('button', {
+                type: 'button',
+                className: 'gc-btn gc-btn-ghost gc-workspace-pick',
+                disabled: picking,
+                onClick: async () => {
+                  if (picking) return
+                  setPicking(true)
+                  setError('')
+                  try {
+                    const picked = await pickDirectory()
+                    if (typeof picked === 'string' && picked.length > 0) update({ workspace: picked })
+                  } catch (failure) {
+                    setError(failure instanceof Error ? failure.message : String(failure))
+                  } finally {
+                    setPicking(false)
+                  }
+                },
+              }, picking ? t('workspacePicking') : t('chooseWorkspace')),
+              (draft.workspace ?? '').length > 0 ? h('button', {
+                type: 'button',
+                className: 'gc-btn gc-btn-ghost',
+                onClick: () => update({ workspace: '' }),
+              }, t('workspaceClear')) : undefined,
+            ),
             h('span', { className: 'gc-hint' }, t('workspaceHint')),
           ),
           h('div', { className: 'gc-toggle-stack' },
@@ -1375,6 +1410,7 @@ window.__ModuleLoader__.load({
           initial: editor.initial,
           models,
           defaultRoot: data?.defaultRoot ?? '',
+          pickDirectory: props.pickDirectory,
           busy: busyAction !== '',
           serverError: editorError,
           onCancel: () => setEditor(undefined),
@@ -1498,6 +1534,9 @@ window.__ModuleLoader__.load({
       .gc-modal-actions { display: flex; align-items: center; gap: 7px; }
       .gc-spacer { flex: 1; }
       .gc-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+      .gc-workspace-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .gc-workspace-row .gc-input { flex: 1; min-width: 0; text-overflow: ellipsis; }
+      .gc-workspace-pick { flex: none; height: 30px; }
       .gc-label { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); }
       .gc-input, .gc-select, .gc-textarea { width: 100%; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 7px; background: var(--dsw-alias-bg-base, #fff); color: inherit; font: inherit; font-size: 12px; padding: 7px 9px; outline: 0; }
       .gc-input:focus, .gc-select:focus, .gc-textarea:focus { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb); }
@@ -1572,13 +1611,15 @@ window.__ModuleLoader__.load({
     `
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.session', 'workspaces'],
+      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.session', 'workspaces', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'group-chat: dictionaries')
         const t = ctx.locale.bind(NS)
+        /** Open the harness directory picker and return the chosen absolute path. */
+        const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.1' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.2' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
@@ -1624,7 +1665,7 @@ window.__ModuleLoader__.load({
           name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ t, ensureAgentSession, runAgentTurn }),
+          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory }),
         }, GroupChatPanel))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',

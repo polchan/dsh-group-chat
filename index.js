@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.1).
+ * Host half of the Group chat bundle (v0.6.2).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -1141,7 +1141,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.1',
+        version: '0.6.2',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),

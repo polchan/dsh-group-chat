@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.2
+
+- Replace the free-text workspace field with a DSH directory-picker interaction: choose a folder, see the selected absolute path, and clear it.
+- The directory input is read-only; the picker uses the harness's native or browse backend.
+
 ## v0.6.1
 
 - Collapse/expand execution-log cards; expanded content scrolls inside a fixed-height area.

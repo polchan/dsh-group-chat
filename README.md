@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.6.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.6.2** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -46,7 +46,7 @@
 
 1. 点「群聊」→「新建群聊」。
 2. 给群起名字，编辑默认成员（名字、头像、模型、人设），可继续添加成员。
-3. 选回复方式；需要文件/命令能力时打开「工具与讨论」里的开关，并确认工作目录。
+3. 选回复方式；需要文件/命令能力时打开「工具与讨论」里的开关，并用「选择目录」按钮通过系统/内置目录选择器设置工作目录。
 4. 创建后在输入框说话；输入 `@` 可点名，Enter 发送，Shift+Enter 换行。
 5. 右上角齿轮打开设置；生成中可点「停止」。
 
@@ -182,7 +182,7 @@ You can also download the zip from [Releases](https://github.com/polchan/dsh-gro
 
 1. Open **Group chats** → **New group**.
 2. Name the room, edit the default members (name, avatar, model, persona), and add up to six members.
-3. Choose a reply mode. To use files or commands, expand **Tools & discussion**, enable the switches, and confirm the workspace path.
+3. Choose a reply mode. To use files or commands, expand **Tools & discussion**, enable the switches, and set the workspace with the **Choose folder** button (system or built-in directory picker).
 4. Chat in the composer. Type `@` to mention a member; Enter sends, Shift+Enter inserts a newline.
 5. Open the gear for settings; use **Stop** while generating.
 
