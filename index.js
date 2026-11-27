@@ -1,0 +1,1409 @@
+/**
+ * Host half of the Group chat bundle (v0.5.1).
+ *
+ * Keeps bot rooms, their members and their shared transcript in a JSON file
+ * under the DSH home, and answers the browser half over one small JSON API plus
+ * a Server-Sent Events stream. Every bot turn is a real model call through
+ * `ctx.llm`, optionally with workspace-scoped file tools, optional PowerShell,
+ * and @-driven follow-up turns between bots.
+ */
+import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+
+/** Cordis services required before this plugin can answer requests. */
+export const inject = ['llm', 'webServer']
+
+/** JSON API path. */
+const API_PATH = '/group-chat/api'
+
+/** Server-Sent Events path. */
+const EVENTS_PATH = '/group-chat/events'
+
+/** Largest request body accepted by the API, in characters. */
+const MAX_BODY = 1_000_000
+
+/** Largest retained transcript per room. */
+const MAX_MESSAGES = 400
+
+/** Largest number of bots a room may hold. */
+const MAX_MEMBERS = 6
+
+/** Largest number of history messages a bot receives. */
+const HISTORY_MESSAGES = 80
+
+/** Largest number of characters of history a bot receives. */
+const HISTORY_CHARS = 18_000
+
+/** Model-catalog cache lifetime in milliseconds. */
+const CATALOG_TTL = 60_000
+
+/** Tool loop budget per bot turn. */
+const MAX_TOOL_ROUNDS = 6
+
+/** Largest file read by the file tools, in bytes. */
+const MAX_FILE_BYTES = 1_000_000
+
+/** Largest tool result handed back to a model, in characters. */
+const MAX_TOOL_OUTPUT = 12_000
+
+/** Default cap on one continuous bot discussion, including the first replies. */
+const DEFAULT_BOT_TURNS = 3
+
+/** Avatar colors assigned to new bots, in order. */
+const AVATAR_COLORS = ['#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#ef4444']
+
+/** Workspace-scoped file tools offered to bots. */
+const FILE_TOOLS = [
+  {
+    name: 'list_files',
+    description: 'List files and directories inside the group workspace. Paths are relative to the workspace root.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory relative to the workspace root; defaults to the root.' },
+        depth: { type: 'integer', minimum: 1, maximum: 4, description: 'Recursion depth; defaults to 2.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_file',
+    description: 'Read a UTF-8 text file inside the group workspace, returning numbered lines.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path relative to the workspace root.' },
+        offset: { type: 'integer', minimum: 1, description: 'First line to read, 1-based; defaults to 1.' },
+        limit: { type: 'integer', minimum: 1, maximum: 400, description: 'Maximum lines to return; defaults to 200.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Write a complete UTF-8 text file inside the group workspace, creating parent directories.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path relative to the workspace root.' },
+        content: { type: 'string', description: 'Complete file content to write.' },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_files',
+    description: 'Search text files inside the group workspace for a literal query, returning file and line matches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Literal text to find, case-insensitive.' },
+        path: { type: 'string', description: 'Directory relative to the workspace root; defaults to the root.' },
+        maxResults: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum matches; defaults to 50.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+]
+
+/** Optional shell tool, offered only when the room enables it. */
+const SHELL_TOOL = {
+  name: 'run_command',
+  description: 'Run a PowerShell command in the group workspace and return its exit code and output.',
+  parameters: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'PowerShell command to run.' },
+      timeoutSeconds: { type: 'integer', minimum: 1, maximum: 60, description: 'Timeout in seconds; defaults to 30.' },
+    },
+    required: ['command'],
+    additionalProperties: false,
+  },
+}
+
+/**
+ * Resolve the DSH home the same way the harness does: an explicit
+ * `$DSH_HOME`, else `~/.dsh`.
+ * @returns {string} absolute home directory.
+ */
+function resolveHome() {
+  const configured = (process.env.DSH_HOME ?? '').trim()
+  return configured.length > 0 ? configured : join(homedir(), '.dsh')
+}
+
+/** Absolute path of the plugin state file. */
+function stateFile() {
+  return join(resolveHome(), 'group-chat', 'state.json')
+}
+
+/** Read the persisted state, falling back to an empty document. */
+function loadState() {
+  const file = stateFile()
+  if (!existsSync(file)) return { version: 1, groups: [] }
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.groups)) {
+      return { version: 1, groups: [] }
+    }
+    return { version: 1, groups: parsed.groups.map(normalizeGroup).filter(group => group !== undefined) }
+  } catch {
+    return { version: 1, groups: [] }
+  }
+}
+
+/** Persist the state atomically. */
+function saveState(state) {
+  try {
+    const file = stateFile()
+    mkdirSync(join(resolveHome(), 'group-chat'), { recursive: true })
+    const temporary = `${file}.${process.pid}.tmp`
+    writeFileSync(temporary, JSON.stringify(state, undefined, 2), 'utf8')
+    renameSync(temporary, file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Coerce one value to a trimmed string with a maximum length. */
+function text(value, maximum) {
+  return typeof value === 'string' ? value.trim().slice(0, maximum) : ''
+}
+
+/** Clamp one numeric value into an inclusive integer range. */
+function clamp(value, minimum, maximum, fallback) {
+  const number = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback
+  return Math.min(maximum, Math.max(minimum, number))
+}
+
+/** Normalize one stored bot. */
+function normalizeMember(raw, index) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const name = text(raw.name, 40)
+  if (name.length === 0) return undefined
+  return {
+    id: text(raw.id, 80) || randomUUID(),
+    name,
+    emoji: text(raw.emoji, 8) || '🤖',
+    color: text(raw.color, 20) || AVATAR_COLORS[index % AVATAR_COLORS.length],
+    provider: text(raw.provider, 80),
+    model: text(raw.model, 120),
+    persona: text(raw.persona, 4000),
+    isLead: raw.isLead === true,
+    isAgent: raw.isAgent === true,
+    sessionId: text(raw.sessionId, 100),
+  }
+}
+
+/** Normalize one stored tool record. */
+function normalizeTool(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const name = text(raw.name, 80)
+  if (name.length === 0) return undefined
+  return {
+    name,
+    ok: raw.ok !== false,
+    detail: text(raw.detail, 240),
+  }
+}
+
+/** Normalize one stored message. */
+function normalizeMessage(raw, memberById) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const rawRole = raw.role === 'user' || raw.role === 'bot' || raw.role === 'system' || raw.role === 'log'
+    ? raw.role
+    : 'system'
+  const agentLog = rawRole === 'log' || raw.agentLog === true
+  const role = agentLog ? 'bot' : rawRole
+  const member = role === 'bot' ? memberById.get(text(raw.memberId, 80)) : undefined
+  const tools = Array.isArray(raw.tools)
+    ? raw.tools.map(normalizeTool).filter(tool => tool !== undefined).slice(0, 20)
+    : []
+  const body = text(raw.text, 20_000)
+  return {
+    id: text(raw.id, 80) || randomUUID(),
+    role,
+    memberId: member?.id,
+    name: text(raw.name, 40) || (role === 'user' ? '我' : member?.name ?? '系统'),
+    emoji: text(raw.emoji, 8) || (role === 'user' ? '🙂' : member?.emoji ?? '🤖'),
+    ...member === undefined ? {} : {
+      provider: member.provider,
+      model: member.model,
+      color: member.color,
+    },
+    text: agentLog && !body.startsWith('⚙️ Agent') ? `⚙️ Agent 执行过程\n${body}` : body,
+    at: text(raw.at, 40) || new Date().toISOString(),
+    ...tools.length === 0 ? {} : { tools },
+    ...agentLog ? { agentLog: true } : {},
+    ...raw.status === 'running' || raw.status === 'done' || raw.status === 'error' ? { status: raw.status } : {},
+    ...raw.error === true ? { error: true } : {},
+  }
+}
+
+/** Normalize one stored room; invalid records are dropped. */
+function normalizeGroup(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const name = text(raw.name, 60)
+  if (name.length === 0) return undefined
+  const members = Array.isArray(raw.members)
+    ? raw.members.map(normalizeMember).filter(member => member !== undefined).slice(0, MAX_MEMBERS)
+    : []
+  if (members.length === 0) return undefined
+  if (!members.some(member => member.isLead)) members[0].isLead = true
+  const memberById = new Map(members.map(member => [member.id, member]))
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.map(message => normalizeMessage(message, memberById)).filter(message => message !== undefined)
+    : []
+  const mode = raw.mode === 'all' || raw.mode === 'mention' ? raw.mode : 'lead'
+  const now = new Date().toISOString()
+  return {
+    id: text(raw.id, 80) || randomUUID(),
+    name,
+    mode,
+    workspace: text(raw.workspace, 1000),
+    toolsEnabled: raw.toolsEnabled !== false,
+    allowShell: raw.allowShell === true,
+    botMentions: raw.botMentions !== false,
+    maxBotTurns: clamp(raw.maxBotTurns, 1, 8, DEFAULT_BOT_TURNS),
+    members,
+    messages: messages.slice(-MAX_MESSAGES),
+    createdAt: text(raw.createdAt, 40) || now,
+    updatedAt: text(raw.updatedAt, 40) || now,
+  }
+}
+
+/** Normalize a room supplied by the browser before storing it. */
+function cleanGroupInput(raw, previous) {
+  const name = text(raw?.name, 60)
+  if (name.length === 0) throw new ApiError(400, '群聊名称不能为空。')
+  if (!Array.isArray(raw?.members) || raw.members.length === 0) {
+    throw new ApiError(400, '至少需要一位机器人成员。')
+  }
+  if (raw.members.length > MAX_MEMBERS) {
+    throw new ApiError(400, `一个群最多 ${MAX_MEMBERS} 位成员。`)
+  }
+  const seenNames = new Set()
+  const seenIds = new Set()
+  const members = raw.members.map((entry, index) => {
+    const member = normalizeMember(entry, index)
+    if (member === undefined) throw new ApiError(400, '每位成员都需要一个名称。')
+    if (seenNames.has(member.name)) throw new ApiError(400, `成员名称「${member.name}」重复了。`)
+    seenNames.add(member.name)
+    const id = seenIds.has(member.id) ? randomUUID() : member.id
+    seenIds.add(id)
+    const isAgent = member.isAgent === true
+    return { ...member, id, isLead: false, isAgent, sessionId: isAgent ? member.sessionId : '' }
+  })
+  const requestedLead = text(raw.leadId, 80)
+  let leadIndex = raw.members.findIndex(entry => entry?.isLead === true)
+  if (leadIndex < 0) leadIndex = raw.members.findIndex(entry => text(entry?.id, 80) === requestedLead)
+  if (leadIndex < 0 && previous !== undefined) {
+    const previousLeadName = previous.members.find(member => member.isLead)?.name
+    leadIndex = members.findIndex(member => member.name === previousLeadName)
+  }
+  if (leadIndex < 0) leadIndex = 0
+  members[leadIndex].isLead = true
+  const mode = raw.mode === 'all' || raw.mode === 'mention' ? raw.mode : 'lead'
+  const requestedWorkspace = text(raw?.workspace, 1000)
+  let workspace = previous?.workspace ?? ''
+  if (requestedWorkspace.length > 0) {
+    if (!isAbsolute(requestedWorkspace)) throw new ApiError(400, '工作目录必须是绝对路径。')
+    workspace = resolve(requestedWorkspace)
+  }
+  const toolsEnabled = raw?.toolsEnabled === undefined
+    ? previous?.toolsEnabled ?? true
+    : raw.toolsEnabled === true
+  const allowShell = raw?.allowShell === undefined
+    ? previous?.allowShell ?? false
+    : raw.allowShell === true
+  const botMentions = raw?.botMentions === undefined
+    ? previous?.botMentions ?? true
+    : raw.botMentions === true
+  const maxBotTurns = clamp(raw?.maxBotTurns, 1, 8, previous?.maxBotTurns ?? DEFAULT_BOT_TURNS)
+  return {
+    id: previous?.id ?? randomUUID(),
+    name,
+    mode,
+    workspace,
+    toolsEnabled,
+    allowShell: toolsEnabled && allowShell,
+    botMentions,
+    maxBotTurns,
+    members,
+    messages: previous?.messages ?? [],
+    createdAt: previous?.createdAt ?? new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+/** One API failure answered as JSON. */
+class ApiError extends Error {
+  /**
+   * @param {number} status - HTTP status to answer.
+   * @param {string} message - user-readable diagnosis.
+   */
+  constructor(status, message) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** Write one JSON response. */
+function respond(res, status, payload) {
+  if (res.writableEnded) return
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  })
+  res.end(body)
+}
+
+/** Read one JSON request body. */
+async function readJson(req) {
+  let body = ''
+  for await (const chunk of req) {
+    body += chunk
+    if (body.length > MAX_BODY) throw new ApiError(413, '请求体过大。')
+  }
+  if (body.length === 0) return {}
+  try {
+    return JSON.parse(body)
+  } catch {
+    throw new ApiError(400, '请求体不是合法 JSON。')
+  }
+}
+
+/** Build the stable client-facing state. */
+function publicState(state) {
+  return {
+    version: 1,
+    groups: [...state.groups]
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+      .map(group => ({
+        id: group.id,
+        name: group.name,
+        mode: group.mode,
+        workspace: group.workspace,
+        toolsEnabled: group.toolsEnabled,
+        allowShell: group.allowShell,
+        botMentions: group.botMentions,
+        maxBotTurns: group.maxBotTurns,
+        members: group.members,
+        messages: group.messages,
+        createdAt: group.createdAt,
+        updatedAt: group.updatedAt,
+      })),
+  }
+}
+
+/** Pick one of the room's bots as the lead. */
+function leadOf(group) {
+  return group.members.find(member => member.isLead) ?? group.members[0]
+}
+
+/** Resolve the members explicitly @mentioned in one message, longest names first. */
+function mentionedMembersIn(value, members) {
+  const found = []
+  let remaining = value
+  for (const member of [...members].sort((left, right) => right.name.length - left.name.length)) {
+    const token = `@${member.name}`
+    if (remaining.includes(token)) {
+      found.push(member)
+      remaining = remaining.split(token).join(' ')
+    }
+  }
+  return found
+}
+
+/** Build the speaker transcript handed to one bot, newest messages first in priority. */
+function transcriptFor(group) {
+  const lines = []
+  let used = 0
+  for (let index = group.messages.length - 1; index >= 0; index -= 1) {
+    const message = group.messages[index]
+    if (message.text.length === 0) continue
+    const line = `${message.name}：${message.text.slice(0, 2000)}`
+    if (lines.length > 0 && used + line.length > HISTORY_CHARS) break
+    const bounded = line.slice(0, Math.max(0, HISTORY_CHARS - used))
+    if (bounded.length === 0) break
+    lines.unshift(bounded)
+    used += bounded.length + 1
+    if (lines.length >= HISTORY_MESSAGES) break
+  }
+  return lines.join('\n')
+}
+
+/** The tool schemas available to one room. */
+function toolSchemas(group) {
+  if (!group.toolsEnabled) return []
+  return group.allowShell ? [...FILE_TOOLS, SHELL_TOOL] : [...FILE_TOOLS]
+}
+
+/** The absolute workspace root of one room. */
+function workspaceRoot(group, fallback) {
+  return group.workspace.length > 0 ? group.workspace : fallback
+}
+
+/** Resolve a workspace-relative path and refuse escapes. */
+function safePath(root, requested) {
+  const base = resolve(root)
+  const target = resolve(base, requested.length > 0 ? requested : '.')
+  const normal = value => process.platform === 'win32' ? value.toLowerCase() : value
+  if (normal(target) !== normal(base) && !normal(target).startsWith(`${normal(base)}${sep}`)) {
+    throw new Error('路径超出了群聊工作目录。')
+  }
+  return target
+}
+
+/** Recursively collect workspace entries. */
+function collectEntries(root, start, depth, entries, limit) {
+  if (entries.length >= limit) return
+  let listing
+  try {
+    listing = readdirSync(start, { withFileTypes: true })
+  } catch {
+    return
+  }
+  listing.sort((left, right) => Number(right.isDirectory()) - Number(left.isDirectory())
+    || left.name.localeCompare(right.name))
+  for (const entry of listing) {
+    if (entries.length >= limit) return
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.cache') continue
+    const full = join(start, entry.name)
+    const display = relative(root, full).split(sep).join('/')
+    if (entry.isSymbolicLink()) {
+      entries.push(`${display}@`)
+      continue
+    }
+    if (entry.isDirectory()) {
+      entries.push(`${display}/`)
+      if (depth > 1) collectEntries(root, full, depth - 1, entries, limit)
+    } else {
+      entries.push(display)
+    }
+  }
+}
+
+/** Search text files under one directory for a literal query. */
+function searchDirectory(root, start, query, matches, limit) {
+  if (matches.length >= limit) return
+  let listing
+  try {
+    listing = readdirSync(start, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of listing) {
+    if (matches.length >= limit) return
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.cache') continue
+    const full = join(start, entry.name)
+    if (entry.isSymbolicLink()) continue
+    if (entry.isDirectory()) {
+      searchDirectory(root, full, query, matches, limit)
+      continue
+    }
+    let size
+    try {
+      size = statSync(full).size
+    } catch {
+      continue
+    }
+    if (size > 2_000_000) continue
+    let content
+    try {
+      content = readFileSync(full, 'utf8')
+    } catch {
+      continue
+    }
+    if (content.includes('\u0000')) continue
+    const lines = content.split(/\r?\n/)
+    for (let index = 0; index < lines.length; index += 1) {
+      if (lines[index].toLowerCase().includes(query)) {
+        matches.push(`${relative(root, full).split(sep).join('/')}:${index + 1}: ${lines[index].trim().slice(0, 160)}`)
+        if (matches.length >= limit) return
+      }
+    }
+  }
+}
+
+/** Execute one PowerShell command in the workspace. */
+function runShell(root, command, timeoutSeconds) {
+  return new Promise((resolveRun) => {
+    const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
+    const args = process.platform === 'win32'
+      ? ['-NoProfile', '-NonInteractive', '-Command', command]
+      : ['-lc', command]
+    const timeout = clamp(timeoutSeconds, 1, 60, 30) * 1000
+    execFile(shell, args, {
+      cwd: root,
+      timeout,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      const exitCode = error !== null && typeof error.code === 'number' ? error.code : error === null ? 0 : 1
+      const output = [stdout, stderr].filter(part => part.length > 0).join('\n').trim()
+      const text = `exit ${exitCode}${output.length > 0 ? `\n${output}` : ''}`
+      resolveRun({
+        text: text.slice(0, MAX_TOOL_OUTPUT),
+        isError: exitCode !== 0,
+        detail: `exit ${exitCode}`,
+      })
+    })
+  })
+}
+
+/**
+ * Execute one model-requested tool call inside the group workspace.
+ * @returns {Promise<{ text: string, isError: boolean, detail: string }>} tool result.
+ */
+async function executeTool(group, fallbackRoot, call) {
+  let args
+  try {
+    args = call.arguments.length > 0 ? JSON.parse(call.arguments) : {}
+  } catch {
+    return { text: '工具参数不是合法 JSON。', isError: true, detail: 'invalid JSON' }
+  }
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return { text: '工具参数必须是对象。', isError: true, detail: 'invalid arguments' }
+  }
+  const root = workspaceRoot(group, fallbackRoot)
+  try {
+    if (call.name === 'list_files') {
+      const target = safePath(root, text(args.path, 500))
+      if (!statSync(target).isDirectory()) throw new Error('路径不是目录。')
+      const entries = []
+      collectEntries(root, target, clamp(args.depth, 1, 4, 2), entries, 200)
+      return {
+        text: entries.length > 0 ? entries.join('\n') : '(empty directory)',
+        isError: false,
+        detail: `${entries.length} entries`,
+      }
+    }
+    if (call.name === 'read_file') {
+      const target = safePath(root, text(args.path, 800))
+      const stat = statSync(target)
+      if (!stat.isFile()) throw new Error('路径不是文件。')
+      if (stat.size > MAX_FILE_BYTES) throw new Error('文件超过 1 MB，无法读取。')
+      const lines = readFileSync(target, 'utf8').split(/\r?\n/)
+      const offset = clamp(args.offset, 1, Math.max(1, lines.length), 1)
+      const limit = clamp(args.limit, 1, 400, 200)
+      const slice = lines.slice(offset - 1, offset - 1 + limit)
+      return {
+        text: `${slice.map((line, index) => `${offset + index}: ${line}`).join('\n')}\n\n(${lines.length} lines total)`.slice(0, MAX_TOOL_OUTPUT),
+        isError: false,
+        detail: `${slice.length} lines`,
+      }
+    }
+    if (call.name === 'write_file') {
+      const target = safePath(root, text(args.path, 800))
+      const content = typeof args.content === 'string' ? args.content : ''
+      if (content.length > 400_000) throw new Error('写入内容超过 400 KB。')
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, content, 'utf8')
+      return {
+        text: `已写入 ${relative(root, target).split(sep).join('/')}（${Buffer.byteLength(content)} 字节）。`,
+        isError: false,
+        detail: `${Buffer.byteLength(content)} bytes`,
+      }
+    }
+    if (call.name === 'search_files') {
+      const query = text(args.query, 200).toLowerCase()
+      if (query.length === 0) throw new Error('搜索词不能为空。')
+      const target = safePath(root, text(args.path, 500))
+      const matches = []
+      const limit = clamp(args.maxResults, 1, 100, 50)
+      if (statSync(target).isFile()) {
+        const content = readFileSync(target, 'utf8')
+        content.split(/\r?\n/).forEach((line, index) => {
+          if (matches.length < limit && line.toLowerCase().includes(query)) {
+            matches.push(`${relative(root, target).split(sep).join('/')}:${index + 1}: ${line.trim().slice(0, 160)}`)
+          }
+        })
+      } else {
+        searchDirectory(root, target, query, matches, limit)
+      }
+      return {
+        text: matches.length > 0 ? matches.join('\n') : '(no matches)',
+        isError: false,
+        detail: `${matches.length} matches`,
+      }
+    }
+    if (call.name === 'run_command') {
+      if (!group.toolsEnabled || !group.allowShell) throw new Error('这个群没有启用命令执行。')
+      const command = text(args.command, 4000)
+      if (command.length === 0) throw new Error('命令不能为空。')
+      return await runShell(root, command, args.timeoutSeconds)
+    }
+    return { text: `未知工具：${call.name}`, isError: true, detail: 'unknown tool' }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { text: `工具执行失败：${message}`, isError: true, detail: message.slice(0, 200) }
+  }
+}
+
+/** Compose the system prompt of one bot. */
+function systemPrompt(group, bot, fallbackRoot) {
+  const roster = group.members
+    .map(member => `${member.name}${member.isLead ? '（主管）' : ''}`)
+    .join('、')
+  const lines = [
+    `你是群聊「${group.name}」里的成员「${bot.name}」。`,
+    bot.persona.length > 0 ? `你的人设：${bot.persona}` : '',
+    `群成员：${roster}。你是其中一员，不是助手，也不是旁白。`,
+    '请像群聊里的真人成员一样，使用与最新一条消息相同的语言自然地回复。',
+    '只输出你要发到群里的话：不要写名字前缀，不要复述聊天记录，不要解释你是 AI。',
+    '回复要简短、有观点，通常不超过 180 字；可以接梗、反驳或补充别人的观点。',
+    '不要使用 Markdown 标题；需要列举时用短句。',
+  ]
+  if (group.toolsEnabled) {
+    lines.push(`你可以使用工具在群聊工作目录 ${workspaceRoot(group, fallbackRoot)} 内查看和修改文件。`)
+    lines.push('需要确认文件内容或目录结构时先调用工具，不要编造没读过的文件内容。')
+    lines.push('修改文件前先读取相关文件；写文件会直接落盘。')
+  }
+  if (group.toolsEnabled && group.allowShell) {
+    lines.push('你还可以执行 PowerShell 命令；命令在工作目录中运行，请只做用户要求的事情。')
+  }
+  if (group.botMentions) {
+    lines.push('如果想请另一位群成员补充或接手，可以在回复里用 @对方名字 点名；系统会把消息接给对方继续讨论。')
+  }
+  return lines.filter(line => line.length > 0).join('\n')
+}
+
+/**
+ * Stream one model call, collecting visible text and tool calls.
+ * @returns {Promise<{ text: string, calls: Array<object>, failure: string }>} turn result.
+ */
+async function streamModel(ctx, group, bot, messages, signal, emitDelta, fallbackRoot) {
+  let reply = ''
+  let failure = ''
+  let finishKind = 'stop'
+  const closed = new Map()
+  const partial = new Map()
+  const tools = toolSchemas(group)
+  try {
+    const chunks = ctx.llm.stream({
+      provider: bot.provider,
+      model: bot.model,
+      system: systemPrompt(group, bot, fallbackRoot),
+      messages,
+      ...tools.length === 0 ? {} : { tools },
+      maxTokens: 1800,
+      signal,
+    })
+    for await (const chunk of chunks) {
+      if (chunk.type === 'text-delta') {
+        reply += chunk.text
+        emitDelta(chunk.text)
+      } else if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') {
+        if (!partial.has(chunk.index)) partial.set(chunk.index, { id: '', name: '', arguments: '' })
+      } else if (chunk.type === 'tool-call-delta') {
+        const current = partial.get(chunk.index) ?? { id: '', name: '', arguments: '' }
+        current.id = chunk.id
+        if (chunk.name !== undefined) current.name = chunk.name
+        current.arguments += chunk.argumentsDelta
+        partial.set(chunk.index, current)
+      } else if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+        closed.set(chunk.index, chunk.block)
+      } else if (chunk.type === 'finish') {
+        finishKind = chunk.reason.kind
+        if (chunk.reason.kind === 'error') failure = chunk.reason.failure?.message ?? '模型调用失败'
+        else if (chunk.reason.kind === 'aborted') failure = '已停止'
+      }
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error)
+  }
+  const calls = [...closed.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([, block]) => block)
+  if (calls.length === 0 && finishKind === 'tool-calls') {
+    for (const [, current] of [...partial.entries()].sort((left, right) => left[0] - right[0])) {
+      if (current.name.length > 0) {
+        calls.push({
+          type: 'tool-call',
+          id: current.id || randomUUID(),
+          name: current.name,
+          arguments: current.arguments,
+        })
+      }
+    }
+  }
+  return { text: reply, calls, failure }
+}
+
+/**
+ * Run one bot turn, including any tool calls and follow-up model rounds.
+ * @returns {Promise<{ text: string, error?: string, tools: Array<object> }>} final reply.
+ */
+async function runBot(ctx, group, bot, signal, fallbackRoot, emit) {
+  if (bot.provider.length === 0 || bot.model.length === 0) {
+    return { text: '', error: `「${bot.name}」还没有选择模型。`, tools: [] }
+  }
+  const prompt = [
+    '下面是群聊最近的记录：',
+    transcriptFor(group),
+    '',
+    `现在轮到你（${bot.name}）回复。请直接发出你的群聊消息。`,
+  ].join('\n')
+  const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }]
+  const toolsUsed = []
+  let combined = ''
+  let failure = ''
+  for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+    const turn = await streamModel(ctx, group, bot, messages, signal, delta => {
+      emit({ type: 'delta', text: delta })
+    }, fallbackRoot)
+    if (turn.text.trim().length > 0) combined += `${combined.length > 0 ? '\n' : ''}${turn.text.trim()}`
+    if (turn.failure.length > 0) {
+      failure = turn.failure
+      break
+    }
+    if (turn.calls.length === 0) break
+    if (round >= MAX_TOOL_ROUNDS) {
+      failure = '工具调用轮数达到上限。'
+      break
+    }
+    messages.push({
+      role: 'assistant',
+      id: randomUUID(),
+      content: [
+        ...turn.text.trim().length > 0 ? [{ type: 'text', text: turn.text }] : [],
+        ...turn.calls,
+      ],
+      source: { kind: 'model', provider: bot.provider, model: bot.model },
+    })
+    for (const call of turn.calls) {
+      const result = await executeTool(group, fallbackRoot, call)
+      toolsUsed.push({ name: call.name, ok: !result.isError, detail: result.detail })
+      emit({ type: 'tool', tool: call.name, ok: !result.isError, detail: result.detail })
+      messages.push({
+        role: 'tool',
+        id: randomUUID(),
+        toolCallId: call.id,
+        content: [{ type: 'text', text: result.text }],
+        source: { kind: 'tool', callId: call.id },
+        ...result.isError ? { isError: true } : {},
+      })
+    }
+  }
+  const cleaned = combined.trim()
+  if (cleaned.length === 0) {
+    return {
+      text: '',
+      error: failure.length > 0 ? failure : '模型没有返回内容。',
+      tools: toolsUsed,
+    }
+  }
+  return { text: cleaned, ...failure.length > 0 ? { error: failure } : {}, tools: toolsUsed }
+}
+
+/** Append one bot reply to the room and return the stored message. */
+function appendReply(group, bot, result, messageId) {
+  const failureText = result.error ?? '模型没有返回内容。'
+  const tools = Array.isArray(result.tools) ? result.tools.filter(tool => tool !== undefined) : []
+  const message = {
+    id: messageId,
+    role: 'bot',
+    memberId: bot.id,
+    name: bot.name,
+    emoji: bot.emoji,
+    provider: bot.provider,
+    model: bot.model,
+    color: bot.color,
+    text: result.text.length > 0 ? result.text : failureText,
+    at: new Date().toISOString(),
+    ...tools.length === 0 ? {} : { tools },
+    ...result.error === undefined ? {} : { error: true },
+  }
+  group.messages.push(message)
+  if (group.messages.length > MAX_MESSAGES) group.messages.splice(0, group.messages.length - MAX_MESSAGES)
+  group.updatedAt = new Date().toISOString()
+  return message
+}
+
+/**
+ * Host plugin entry.
+ * @param {object} ctx - Host context carrying `llm` and `webServer`.
+ */
+export function apply(ctx) {
+  const state = loadState()
+  const running = new Map()
+  const agentPending = new Map()
+  const subscribers = new Map()
+  let catalogCache
+  let clientReady
+  /** Persist one mutation and keep a write failure host-side. */
+  const persist = () => {
+    if (!saveState(state)) ctx.logger.error('group-chat: could not persist state')
+  }
+
+  /** Resolve the workspace most recently used by the harness. */
+  function defaultRoot() {
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const list = typeof registry?.list === 'function' ? registry.list() : []
+      const path = list?.[0]?.path
+      if (typeof path === 'string' && path.length > 0) return path
+    } catch {
+      // A profile without workspace grouping falls back to the process directory.
+    }
+    return process.cwd()
+  }
+
+  /** Broadcast one event to every connected browser. */
+  function broadcast(event) {
+    const payload = `event: chat\ndata: ${JSON.stringify(event)}\n\n`
+    for (const response of subscribers.keys()) {
+      try {
+        response.write(payload)
+      } catch {
+        subscribers.delete(response)
+      }
+    }
+  }
+
+  /**
+   * Read enabled providers and their advertised models, with a short cache.
+   * @returns {Promise<Array<{ id: string, name: string, models: Array<{ id: string, name: string }> }>>} catalog.
+   */
+  async function catalog(refresh = false) {
+    if (!refresh && catalogCache !== undefined && Date.now() - catalogCache.at < CATALOG_TTL) return catalogCache.value
+    const value = []
+    if (typeof ctx.llm?.listProviders === 'function') {
+      for (const provider of ctx.llm.listProviders()) {
+        try {
+          const models = await ctx.llm.listModels(provider.id)
+          value.push({
+            id: provider.id,
+            name: provider.name,
+            models: models.map(model => ({ id: model.id, name: model.name })),
+          })
+        } catch {
+          // A provider whose catalog cannot be read is omitted; its saved
+          // member routes remain untouched and still work for replies.
+        }
+      }
+    }
+    catalogCache = { at: Date.now(), value }
+    return value
+  }
+
+  /** Return the catalog already read in this process, without provider I/O. */
+  function knownCatalog() {
+    return catalogCache?.value ?? []
+  }
+
+  /** Find one room or throw. */
+  function requireGroup(groupId) {
+    const group = state.groups.find(candidate => candidate.id === groupId)
+    if (group === undefined) throw new ApiError(404, '这个群聊不存在。')
+    return group
+  }
+
+  /** Find the group/member that owns one Agent session. */
+  function agentOwner(sessionId) {
+    for (const group of state.groups) {
+      const member = group.members.find(candidate => candidate.isAgent === true && candidate.sessionId === sessionId)
+      if (member !== undefined) return { group, member }
+    }
+    return undefined
+  }
+
+  /** Append one execution line to the room-visible Agent log. */
+  function appendAgentLog(sessionId, line) {
+    const pending = agentPending.get(sessionId)
+    if (pending === undefined) return
+    const owner = agentOwner(sessionId)
+    const message = owner?.group.messages.find(candidate => candidate.id === pending.logId)
+    if (owner === undefined || message === undefined) return
+    message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${line}`.slice(-12_000)
+    owner.group.updatedAt = new Date().toISOString()
+    persist()
+    broadcast({ type: 'agent-log', groupId: owner.group.id, message })
+  }
+
+  /** Append one final assistant message from an Agent session to its room. */
+  function appendAgentMessage(sessionId, event) {
+    const pending = agentPending.get(sessionId)
+    if (pending === undefined) return
+    const owner = agentOwner(sessionId)
+    if (owner === undefined) {
+      agentPending.delete(sessionId)
+      return
+    }
+    const content = event.data?.message?.content
+    const replyText = Array.isArray(content)
+      ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n').trim()
+      : ''
+    if (replyText.length === 0) return
+    const id = text(event.data?.message?.id, 100) || randomUUID()
+    if (owner.group.messages.some(message => message.id === id)) return
+    const message = {
+      id,
+      role: 'bot',
+      memberId: owner.member.id,
+      name: owner.member.name,
+      emoji: owner.member.emoji,
+      provider: owner.member.provider,
+      model: owner.member.model,
+      color: owner.member.color,
+      text: replyText,
+      at: new Date().toISOString(),
+      ...pending.tools.length === 0 ? {} : { tools: pending.tools },
+    }
+    owner.group.messages.push(message)
+    if (owner.group.messages.length > MAX_MESSAGES) {
+      owner.group.messages.splice(0, owner.group.messages.length - MAX_MESSAGES)
+    }
+    owner.group.updatedAt = new Date().toISOString()
+    persist()
+    broadcast({ type: 'agent-message', groupId: owner.group.id, message })
+  }
+
+  /** Finish one Agent turn and release its typing indicator. */
+  function finishAgentTurn(sessionId, note) {
+    const pending = agentPending.get(sessionId)
+    if (pending === undefined) return
+    const owner = agentOwner(sessionId)
+    agentPending.delete(sessionId)
+    if (owner !== undefined) {
+      const message = owner.group.messages.find(candidate => candidate.id === pending.logId)
+      if (message !== undefined) {
+        message.status = note === 'error' ? 'error' : 'done'
+        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note === 'error' ? '⚠ 执行中断或失败' : '✓ 执行完成'}`
+        owner.group.updatedAt = new Date().toISOString()
+        persist()
+        broadcast({ type: 'agent-log', groupId: owner.group.id, message })
+      }
+      broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id })
+    }
+  }
+
+  /**
+   * Answer one user message, streaming every bot turn and following bot
+   * mentions through a bounded discussion queue.
+   * @param {object} group - room receiving the message.
+   * @param {string} messageText - user text.
+   * @param {string[]} mentionIds - explicitly mentioned member ids.
+   * @param {AbortSignal} signal - cancellation from the HTTP request.
+   * @returns {Promise<void>} resolution after the discussion settles.
+   */
+  async function answer(group, messageText, mentionIds, signal) {
+    if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，请稍候。')
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    running.set(group.id, controller)
+    const fallbackRoot = defaultRoot()
+    try {
+      const mentioned = group.members.filter(member => mentionIds.includes(member.id))
+      let responders
+      if (mentioned.length > 0) responders = mentioned
+      else if (group.mode === 'all') responders = group.members
+      else if (group.mode === 'mention') responders = []
+      else responders = [leadOf(group)]
+      const hadResponders = responders.length > 0
+      responders = responders.filter(member => member.isAgent !== true)
+      group.messages.push({
+        id: randomUUID(),
+        role: 'user',
+        name: '我',
+        emoji: '🙂',
+        text: messageText,
+        at: new Date().toISOString(),
+      })
+      group.updatedAt = new Date().toISOString()
+      persist()
+      if (responders.length === 0) {
+        if (!hadResponders && group.mode === 'mention') {
+          group.messages.push({
+            id: randomUUID(),
+            role: 'system',
+            name: '系统',
+            emoji: '💬',
+            text: '这个群设置为「仅 @ 回复」，请用 @ 点名一位成员。',
+            at: new Date().toISOString(),
+          })
+          group.updatedAt = new Date().toISOString()
+          persist()
+        }
+        return
+      }
+      const queue = responders.map(bot => ({ bot }))
+      const cap = group.botMentions
+        ? Math.max(group.maxBotTurns, responders.length)
+        : responders.length
+      let botTurns = 0
+      let dropped = false
+      while (queue.length > 0) {
+        if (controller.signal.aborted) break
+        if (botTurns >= cap) {
+          dropped = queue.length > 0
+          break
+        }
+        const { bot } = queue.shift()
+        const messageId = randomUUID()
+        broadcast({
+          type: 'turn-start',
+          groupId: group.id,
+          messageId,
+          memberId: bot.id,
+          name: bot.name,
+          emoji: bot.emoji,
+          color: bot.color,
+          provider: bot.provider,
+          model: bot.model,
+        })
+        let result
+        try {
+          result = await runBot(ctx, group, bot, controller.signal, fallbackRoot, event => {
+            broadcast({ ...event, groupId: group.id, messageId })
+          })
+        } catch (error) {
+          result = {
+            text: '',
+            error: error instanceof Error ? error.message : String(error),
+            tools: [],
+          }
+        }
+        if (controller.signal.aborted && result.text.length === 0 && result.error === undefined) {
+          result = { ...result, error: '已停止' }
+        }
+        const stored = appendReply(group, bot, result, messageId)
+        persist()
+        broadcast({
+          type: 'turn-end',
+          groupId: group.id,
+          messageId,
+          text: stored.text,
+          error: stored.error === true,
+          tools: stored.tools ?? [],
+        })
+        botTurns += 1
+        if (!group.botMentions || controller.signal.aborted) continue
+        if (botTurns >= cap) {
+          dropped = queue.length > 0
+          break
+        }
+        for (const member of mentionedMembersIn(result.text, group.members)) {
+          if (member.id === bot.id) continue
+          if (botTurns + queue.length >= cap) {
+            dropped = true
+            break
+          }
+          if (!queue.some(item => item.bot.id === member.id)) queue.push({ bot: member })
+        }
+      }
+      if (dropped) {
+        broadcast({
+          type: 'notice',
+          groupId: group.id,
+          text: `已达到连续讨论上限（${cap} 条），后续 @ 不再自动接话。`,
+        })
+      }
+    } finally {
+      signal.removeEventListener('abort', abort)
+      running.delete(group.id)
+      persist()
+    }
+  }
+
+  /**
+   * Dispatch one API action.
+   * @param {object} payload - parsed request body.
+   * @param {AbortSignal} signal - request cancellation.
+   * @returns {Promise<object>} JSON result.
+   */
+  async function dispatch(payload, signal) {
+    const action = text(payload?.action, 40)
+    if (action === 'state') {
+      return {
+        ok: true,
+        version: '0.5.1',
+        state: publicState(state),
+        models: await catalog(),
+        defaultRoot: defaultRoot(),
+        clientReady,
+      }
+    }
+    if (action === 'client-ready') {
+      const userAgent = text(payload.userAgent, 300)
+      if (userAgent.length > 0) clientReady = {
+        at: new Date().toISOString(),
+        userAgent,
+        version: text(payload.version, 20),
+      }
+      return { ok: true }
+    }
+    if (action === 'create') {
+      const group = cleanGroupInput(payload.group, undefined)
+      state.groups.push(group)
+      persist()
+      return { ok: true, state: publicState(state), groupId: group.id, models: knownCatalog() }
+    }
+    if (action === 'update') {
+      const group = requireGroup(text(payload.groupId, 80))
+      if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能修改。')
+      const input = payload.group ?? {}
+      const updated = cleanGroupInput({ ...group, ...input }, group)
+      const index = state.groups.findIndex(candidate => candidate.id === group.id)
+      state.groups[index] = updated
+      persist()
+      return { ok: true, state: publicState(state), groupId: updated.id, models: knownCatalog() }
+    }
+    if (action === 'delete') {
+      const group = requireGroup(text(payload.groupId, 80))
+      if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能删除。')
+      state.groups = state.groups.filter(candidate => candidate.id !== group.id)
+      persist()
+      return { ok: true, state: publicState(state), models: knownCatalog() }
+    }
+    if (action === 'clear') {
+      const group = requireGroup(text(payload.groupId, 80))
+      if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能清空。')
+      group.messages = []
+      group.updatedAt = new Date().toISOString()
+      persist()
+      return { ok: true, state: publicState(state), models: knownCatalog() }
+    }
+    if (action === 'stop') {
+      const group = requireGroup(text(payload.groupId, 80))
+      running.get(group.id)?.abort()
+      return { ok: true, state: publicState(state), models: knownCatalog() }
+    }
+    if (action === 'bind-agent-session') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
+      if (member === undefined) throw new ApiError(404, '成员不存在。')
+      const sessionId = text(payload.sessionId, 100)
+      if (sessionId.length === 0) throw new ApiError(400, '会话 id 不能为空。')
+      member.isAgent = true
+      member.sessionId = sessionId
+      persist()
+      return { ok: true, state: publicState(state), models: knownCatalog() }
+    }
+    if (action === 'agent-start') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
+      const sessionId = text(payload.sessionId, 100)
+      if (member === undefined || member.isAgent !== true || member.sessionId !== sessionId) {
+        throw new ApiError(400, 'Agent 成员没有绑定到该会话。')
+      }
+      const existing = agentPending.get(sessionId)
+      if (existing !== undefined) return { ok: true, logId: existing.logId }
+      const logId = randomUUID()
+      const log = {
+        id: logId,
+        role: 'bot',
+        agentLog: true,
+        memberId: member.id,
+        name: `${member.name} 执行过程`,
+        emoji: '⚙️',
+        color: member.color,
+        text: '',
+        status: 'running',
+        at: new Date().toISOString(),
+      }
+      group.messages.push(log)
+      if (group.messages.length > MAX_MESSAGES) {
+        group.messages.splice(0, group.messages.length - MAX_MESSAGES)
+      }
+      group.updatedAt = new Date().toISOString()
+      persist()
+      broadcast({ type: 'agent-log', groupId: group.id, message: log })
+      agentPending.set(sessionId, { groupId: group.id, memberId: member.id, tools: [], logId })
+      return { ok: true, logId }
+    }
+    if (action === 'agent-end') {
+      const sessionId = text(payload.sessionId, 100)
+      finishAgentTurn(sessionId, 'error')
+      agentPending.delete(sessionId)
+      return { ok: true }
+    }
+    if (action === 'send') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const messageText = text(payload.text, 8000)
+      if (messageText.length === 0) throw new ApiError(400, '消息不能为空。')
+      const mentionIds = Array.isArray(payload.mentions)
+        ? payload.mentions.map(value => text(value, 80)).filter(Boolean)
+        : []
+      await answer(group, messageText, mentionIds, signal)
+      return { ok: true, state: publicState(state), models: knownCatalog() }
+    }
+    throw new ApiError(400, `未知操作：${action || '(空)'}`)
+  }
+
+  /** Apply the Host/Origin fence and JSON content-type rule. */
+  function requestRejection(req, requireJson) {
+    if (requireJson) {
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
+      if (!contentType.startsWith('application/json')) {
+        return { status: 415, message: '请求必须是 application/json。' }
+      }
+    }
+    const origin = req.headers.origin
+    const site = req.headers['sec-fetch-site']
+    if (typeof origin === 'string' && origin.length > 0) {
+      let allowed = false
+      try {
+        const url = new URL(origin)
+        allowed = url.host === req.headers.host && url.protocol === ctx.webServer.protocol
+      } catch {
+        allowed = false
+      }
+      if (!allowed) return { status: 403, message: '跨站请求被拒绝。' }
+    }
+    if (site === 'cross-site' || site === 'same-site') {
+      return { status: 403, message: '跨站请求被拒绝。' }
+    }
+    if (typeof origin === 'string' || typeof site === 'string') {
+      const connection = ctx.get('connection')
+      const rejection = typeof connection?.requestRejection === 'function'
+        ? connection.requestRejection({ headers: req.headers })
+        : undefined
+      if (rejection !== undefined) return { status: rejection, message: '请求未通过连接认证。' }
+    }
+    return undefined
+  }
+
+  const removeRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: API_PATH,
+    handler: (req, res) => {
+      void (async () => {
+        if (req.method !== 'POST') {
+          respond(res, 405, { ok: false, error: '只接受 POST 请求。' })
+          return
+        }
+        const rejection = requestRejection(req, true)
+        if (rejection !== undefined) {
+          respond(res, rejection.status, { ok: false, error: rejection.message })
+          return
+        }
+        const controller = new AbortController()
+        const close = () => {
+          if (!res.writableEnded) controller.abort()
+        }
+        res.on('close', close)
+        try {
+          const payload = await readJson(req)
+          const result = await dispatch(payload, controller.signal)
+          respond(res, 200, result)
+        } catch (error) {
+          const status = error instanceof ApiError ? error.status : 500
+          const message = error instanceof ApiError
+            ? error.message
+            : '群聊服务暂时不可用，请稍后重试。'
+          if (!(error instanceof ApiError)) ctx.logger.warn('group-chat: request failed')
+          if (!(error instanceof ApiError)) ctx.logger.warn(error)
+          respond(res, status, { ok: false, error: message })
+        } finally {
+          res.off('close', close)
+        }
+      })().catch((error) => {
+        ctx.logger.error('group-chat: unhandled request failure')
+        ctx.logger.error(error)
+        try {
+          respond(res, 500, { ok: false, error: '群聊服务暂时不可用，请稍后重试。' })
+        } catch {
+          // The socket is already gone; there is nothing left to answer.
+        }
+      })
+    },
+  })
+  ctx.effect(() => removeRoute, 'group-chat: HTTP route')
+  const removeEvents = ctx.webServer.register({
+    kind: 'exact',
+    path: EVENTS_PATH,
+    handler: (req, res) => {
+      if (req.method !== 'GET') {
+        respond(res, 405, { ok: false, error: '只接受 GET 请求。' })
+        return
+      }
+      const rejection = requestRejection(req, false)
+      if (rejection !== undefined) {
+        respond(res, rejection.status, { ok: false, error: rejection.message })
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      })
+      res.write(': connected\n\n')
+      const ping = setInterval(() => {
+        try {
+          res.write(': ping\n\n')
+        } catch {
+          subscribers.delete(res)
+        }
+      }, 15_000)
+      subscribers.set(res, ping)
+      const cleanup = () => {
+        clearInterval(ping)
+        subscribers.delete(res)
+        try {
+          res.end()
+        } catch {
+          // The client already closed the socket.
+        }
+      }
+      req.on('close', cleanup)
+      res.on('close', cleanup)
+    },
+  })
+  ctx.effect(() => removeEvents, 'group-chat: SSE route')
+  ctx.effect(() => () => {
+    for (const controller of running.values()) controller.abort()
+    agentPending.clear()
+    for (const [response, ping] of subscribers) {
+      clearInterval(ping)
+      try {
+        response.end()
+      } catch {
+        // The socket is already gone.
+      }
+    }
+    subscribers.clear()
+  }, 'group-chat: abort generations on unload')
+  ctx.effect(() => ctx.on('session/event', (session, event) => {
+    const sessionId = String(session.id)
+    if (!agentPending.has(sessionId)) return
+    if (event.type === 'assistant/message') appendAgentMessage(sessionId, event)
+    else if (event.type === 'tool/call') {
+      const pending = agentPending.get(sessionId)
+      if (pending !== undefined && typeof event.data?.name === 'string') {
+        if (!pending.tools.some(tool => tool.name === event.data.name)) {
+          pending.tools.push({ name: event.data.name, ok: true, detail: '' })
+        }
+        const args = text(event.data.arguments, 240)
+        appendAgentLog(sessionId, `🔧 ${event.data.name}${args.length > 0 ? ` ${args}` : ''}`)
+      }
+    } else if (event.type === 'tool/result') {
+      const content = event.data?.message?.content
+      const result = Array.isArray(content)
+        ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n').trim()
+        : ''
+      appendAgentLog(sessionId, `↳ ${result.slice(0, 500)}${event.data?.message?.isError === true ? ' [error]' : ''}`)
+    } else if (event.type === 'turn/end') {
+      finishAgentTurn(sessionId, event.data?.reason?.kind === 'error'
+        || event.data?.reason?.kind === 'aborted'
+        || event.data?.reason?.kind === 'blocked' ? 'error' : 'done')
+    }
+  }), 'group-chat: agent session events')
+  ctx.effect(() => ctx.on('llm/adapters-updated', () => {
+    catalogCache = undefined
+  }), 'group-chat: invalidate model catalog')
+  ctx.logger.info(`group-chat: ready at ${API_PATH}`)
+}

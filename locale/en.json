@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Multi-model group chats",
+    "description": "Several model-backed bots share one room with streaming replies, file tools, @ mentions, and bot-to-bot discussions. Mark a member as an Agent to run it in a real DSH session with full tools, MCP, subagents and commands.",
+    "detail": "docs/DETAIL.md"
+  }
+}

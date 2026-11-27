@@ -1,0 +1,1597 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-group-chat',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useState, useEffect, useRef, useCallback, useMemo } = React
+
+    const NS = 'groupChat'
+    const PANEL_ID = 'group-chat'
+    const API = '/group-chat/api'
+
+    const zh = {
+      panel: '群聊',
+      title: '多模型群聊',
+      subtitle: '把几位不同模型的机器人拉进同一个房间，@ 谁谁答。',
+      newGroup: '新建群聊',
+      emptyTitle: '还没有群聊',
+      emptyBody: '建一个房间，给每位机器人起名字、挑模型、写人设，然后像群聊一样和它们说话。',
+      emptyChat: '还没有消息，先打个招呼吧。',
+      loading: '正在读取群聊…',
+      refresh: '刷新',
+      members: '成员',
+      settings: '群聊设置',
+      clear: '清空消息',
+      clearConfirm: '清空这个群的全部消息？',
+      delete: '删除群聊',
+      deleteConfirm: '删除这个群聊？消息和成员都会移除。',
+      cancel: '取消',
+      save: '保存',
+      create: '创建',
+      name: '群聊名称',
+      mode: '回复方式',
+      modeLead: '主管回复',
+      modeLeadHint: '只有主管机器人回复',
+      modeAll: '全员回复',
+      modeAllHint: '每位机器人各回一条',
+      modeMention: '仅 @ 回复',
+      modeMentionHint: '被 @ 到的机器人才回复',
+      memberName: '名字',
+      memberEmoji: '头像',
+      memberModel: '模型',
+      memberPersona: '人设 / 说话风格',
+      memberPersonaPlaceholder: '例如：产品经理，说话直接，喜欢先问目标再给方案。',
+      addMember: '添加成员',
+      removeMember: '移除',
+      lead: '主管',
+      setLead: '设为主管',
+      you: '我',
+      system: '系统',
+      send: '发送',
+      sending: '正在输入',
+      stop: '停止',
+      placeholder: '说点什么… 输入 @ 可以点名成员',
+      mentionTitle: '点名成员',
+      noModels: '还没有可用模型，请先在「设置 → 模型」里配置一个模型。',
+      noMembers: '至少保留一位成员。',
+      maxMembers: '一个群最多 6 位成员。',
+      nameRequired: '请填写群聊名称。',
+      memberNameRequired: '每位成员都需要名字。',
+      duplicateMember: '成员名字不能重复。',
+      error: '出错了',
+      retry: '重试',
+      modelMissing: '未选择模型',
+      justNow: '刚刚',
+      mentionRequired: '这个群设置为「仅 @ 回复」，请在消息里 @ 一位成员。',
+      createHint: '成员可以随时在群聊设置里改。',
+      deleteMessage: '删除群聊',
+      tokens: '每个机器人的回复都是一次真实的模型调用，会消耗 token。',
+      close: '关闭',
+      discardConfirm: '放弃未保存的修改？',
+      advanced: '工具与讨论',
+      workspace: '工作目录',
+      workspaceHint: 'Bot 读写文件的根目录（绝对路径）。留空则使用当前工作区。',
+      toolsEnabled: '允许文件工具',
+      toolsEnabledHint: '开放工作目录内的读、写、列目录和搜索能力。',
+      allowShell: '允许执行命令',
+      allowShellHint: '允许 Bot 在工作目录运行 PowerShell；风险较高，默认关闭。',
+      botMentions: '允许机器人互相 @',
+      botMentionsHint: '机器人回复里 @ 其他成员时，对方会自动接话。',
+      maxBotTurns: '连续回复上限',
+      maxBotTurnsHint: '一条用户消息最多触发多少条机器人回复（1–8）。',
+      toolsBadge: '工具',
+      shellBadge: 'Shell',
+      mentionsBadge: '互相 @',
+      toolFailed: '工具失败',
+      streaming: '正在生成…',
+      agentMember: '作为 Agent 运行',
+      agentMemberHint: '为该成员绑定真实 DSH 会话，使用完整工具、MCP、子代理和命令能力。',
+      agentBadge: 'Agent',
+      agentRunning: 'Agent 正在执行',
+      agentError: 'Agent 启动失败',
+      review: '请群友检查',
+      agentLogs: 'Agent 执行记录',
+    }
+
+    const en = {
+      panel: 'Group chats',
+      title: 'Multi-model group chats',
+      subtitle: 'Seat several model-backed bots in one room and @ whoever should answer.',
+      newGroup: 'New group',
+      emptyTitle: 'No group chats yet',
+      emptyBody: 'Create a room, give each bot a name, a model and a persona, then talk to the room.',
+      emptyChat: 'No messages yet. Say hello.',
+      loading: 'Loading group chats…',
+      refresh: 'Refresh',
+      members: 'Members',
+      settings: 'Group settings',
+      clear: 'Clear messages',
+      clearConfirm: 'Clear every message in this group?',
+      delete: 'Delete group',
+      deleteConfirm: 'Delete this group? Its messages and members will be removed.',
+      cancel: 'Cancel',
+      save: 'Save',
+      create: 'Create',
+      name: 'Group name',
+      mode: 'Who replies',
+      modeLead: 'Lead bot',
+      modeLeadHint: 'Only the lead bot replies',
+      modeAll: 'Everyone',
+      modeAllHint: 'Every bot answers once',
+      modeMention: 'Mentions only',
+      modeMentionHint: 'Only @mentioned bots reply',
+      memberName: 'Name',
+      memberEmoji: 'Avatar',
+      memberModel: 'Model',
+      memberPersona: 'Persona / voice',
+      memberPersonaPlaceholder: 'e.g. A blunt product manager who asks for the goal before proposing a plan.',
+      addMember: 'Add member',
+      removeMember: 'Remove',
+      lead: 'Lead',
+      setLead: 'Make lead',
+      you: 'You',
+      system: 'System',
+      send: 'Send',
+      sending: 'typing',
+      stop: 'Stop',
+      placeholder: 'Message the room… type @ to mention a member',
+      mentionTitle: 'Mention a member',
+      noModels: 'No model is available. Configure one under Settings → Models first.',
+      noMembers: 'Keep at least one member.',
+      maxMembers: 'A group holds at most 6 members.',
+      nameRequired: 'Give the group a name.',
+      memberNameRequired: 'Every member needs a name.',
+      duplicateMember: 'Member names must be unique.',
+      error: 'Something went wrong',
+      retry: 'Retry',
+      modelMissing: 'No model selected',
+      justNow: 'just now',
+      mentionRequired: 'This group only answers mentions. @ a member in your message.',
+      createHint: 'Members can be changed later in group settings.',
+      deleteMessage: 'Delete group',
+      tokens: 'Every bot reply is a real model call and consumes tokens.',
+      close: 'Close',
+      discardConfirm: 'Discard unsaved changes?',
+      advanced: 'Tools & discussion',
+      workspace: 'Workspace',
+      workspaceHint: 'Absolute root the bots may read and write. Empty uses the current workspace.',
+      toolsEnabled: 'Allow file tools',
+      toolsEnabledHint: 'Read, write, list and search files inside the workspace.',
+      allowShell: 'Allow command execution',
+      allowShellHint: 'Let bots run PowerShell in the workspace. Higher risk; off by default.',
+      botMentions: 'Allow bot-to-bot @',
+      botMentionsHint: 'When a bot @mentions another member, that member continues the discussion.',
+      maxBotTurns: 'Reply cap',
+      maxBotTurnsHint: 'Maximum bot replies per user message, including the first replies (1–8).',
+      toolsBadge: 'Tools',
+      shellBadge: 'Shell',
+      mentionsBadge: 'Bot @',
+      toolFailed: 'Tool failed',
+      streaming: 'Generating…',
+      agentMember: 'Run as Agent',
+      agentMemberHint: 'Bind this member to a real DSH session with full tools, MCP, subagents and commands.',
+      agentBadge: 'Agent',
+      agentRunning: 'Agent is running',
+      agentError: 'Agent failed to start',
+      review: 'Ask the room to review',
+      agentLogs: 'Agent execution log',
+    }
+
+    const MODES = ['lead', 'all', 'mention']
+
+    /** Read one JSON API result, translating failures into thrown errors. */
+    async function api(body) {
+      const response = await fetch(API, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      let payload
+      try {
+        payload = await response.json()
+      } catch {
+        payload = undefined
+      }
+      if (!response.ok || payload === undefined || payload.ok !== true) {
+        throw new Error(payload?.error || `请求失败（HTTP ${response.status}）`)
+      }
+      return payload
+    }
+
+    /** Format one ISO timestamp for the transcript. */
+    function clock(iso) {
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return ''
+      return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    }
+
+    /** First provider/model pair, preferring the harness default route. */
+    function defaultRoute(models, offset = 0) {
+      const flattened = []
+      for (const provider of models ?? []) {
+        for (const model of provider.models ?? []) {
+          flattened.push({ provider: provider.id, model: model.id })
+        }
+      }
+      if (flattened.length === 0) return { provider: '', model: '' }
+      const preferred = flattened.findIndex(route => route.provider === 'deepseek-account' && route.model === 'deepseek-flash')
+      if (preferred >= 0) return flattened[(preferred + offset) % flattened.length]
+      return flattened[offset % flattened.length]
+    }
+
+    /** Human-readable model label. */
+    function modelLabel(models, provider, model) {
+      for (const entry of models ?? []) {
+        if (entry.id !== provider) continue
+        const found = (entry.models ?? []).find(candidate => candidate.id === model)
+        return found?.name ?? model
+      }
+      return model || '—'
+    }
+
+    /** Resolve the members explicitly @mentioned in one message, longest names first. */
+    function mentionedMembers(text, members) {
+      const found = []
+      let remaining = text
+      const ordered = [...members].sort((left, right) => right.name.length - left.name.length)
+      for (const member of ordered) {
+        const token = `@${member.name}`
+        if (remaining.includes(token)) {
+          found.push(member)
+          remaining = remaining.split(token).join(' ')
+        }
+      }
+      return found
+    }
+
+    /** Replace the trailing @query with a mention. */
+    function applyMention(draft, name) {
+      return draft.replace(/@([^\s@]*)$/, `@${name} `)
+    }
+
+    /** Small inline icon set drawn with the current text color. */
+    function Glyph({ name, size = 16 }) {
+      const common = {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        style: { display: 'block', flex: 'none' },
+      }
+      if (name === 'plus') return h('svg', common, h('path', { d: 'M12 5v14M5 12h14' }))
+      if (name === 'send') return h('svg', common, h('path', { d: 'M4 12l16-8-6 16-3-6-7-2z' }))
+      if (name === 'stop') return h('svg', common, h('rect', { x: 7, y: 7, width: 10, height: 10, rx: 2 }))
+      if (name === 'refresh') return h('svg', common, h('path', { d: 'M20 11a8 8 0 10-2.3 5.7M20 4v7h-7' }))
+      if (name === 'settings') return h('svg', common, h('path', { d: 'M12 3l1.2 2.4 2.6.6 1.9-1.9 2.2 2.2-1.9 1.9.6 2.6L21 12l-2.4 1.2-.6 2.6 1.9 1.9-2.2 2.2-1.9-1.9-2.6.6L12 21l-1.2-2.4-2.6-.6-1.9 1.9-2.2-2.2 1.9-1.9-.6-2.6L3 12l2.4-1.2.6-2.6-1.9-1.9 2.2-2.2 1.9 1.9 2.6-.6z' }), h('circle', { cx: 12, cy: 12, r: 3 }))
+      if (name === 'trash') return h('svg', common, h('path', { d: 'M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v5M14 11v5' }))
+      if (name === 'close') return h('svg', common, h('path', { d: 'M6 6l12 12M18 6L6 18' }))
+      if (name === 'chat') return h('svg', common, h('path', { d: 'M21 12a8 8 0 01-8 8H5l-2 2V12a8 8 0 018-8h2a8 8 0 018 8z' }), h('path', { d: 'M8 11h8M8 15h5' }))
+      if (name === 'users') return h('svg', common, h('circle', { cx: 9, cy: 8, r: 3 }), h('path', { d: 'M3 20c0-3 2.7-5 6-5s6 2 6 5M16 6a3 3 0 010 6M18 20c0-2-.6-3.5-1.8-4.6' }))
+      if (name === 'spark') return h('svg', common, h('path', { d: 'M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z' }), h('path', { d: 'M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z' }))
+      return h('svg', common)
+    }
+
+    /** Round avatar with an emoji and a colored ring. */
+    function Avatar({ emoji, color, size = 32 }) {
+      return h('span', {
+        className: 'gc-avatar',
+        style: { width: size, height: size, borderColor: color || '#8b8b8b', fontSize: Math.max(14, size * 0.52) },
+        'aria-hidden': true,
+      }, emoji || '🤖')
+    }
+
+    /** Small mode label. */
+    function modeLabel(t, mode) {
+      if (mode === 'all') return t('modeAll')
+      if (mode === 'mention') return t('modeMention')
+      return t('modeLead')
+    }
+
+    /** Merge one SSE chat event into the loaded panel data. */
+    function applyStreamEvent(data, event) {
+      if (data === undefined || data.state === undefined || !Array.isArray(data.state.groups)) return data
+      let changed = false
+      const groups = data.state.groups.map(group => {
+        if (group.id !== event.groupId) return group
+        const messages = Array.isArray(group.messages) ? group.messages : []
+        if (event.type === 'agent-log' && event.message !== undefined) {
+          const index = messages.findIndex(message => message.id === event.message.id)
+          changed = true
+          return {
+            ...group,
+            messages: index >= 0
+              ? messages.map((message, at) => at === index ? event.message : message)
+              : [...messages, event.message],
+          }
+        }
+        if (event.type === 'agent-message' && event.message !== undefined) {
+          if (messages.some(message => message.id === event.message.id)) return group
+          changed = true
+          return { ...group, messages: [...messages, event.message] }
+        }
+        if (event.type === 'notice') {
+          changed = true
+          return {
+            ...group,
+            messages: [...messages, {
+              id: `notice-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+              role: 'system',
+              name: 'System',
+              emoji: '💬',
+              text: event.text ?? '',
+              at: new Date().toISOString(),
+            }],
+          }
+        }
+        const index = messages.findIndex(message => message.id === event.messageId)
+        if (event.type === 'turn-start') {
+          if (index >= 0) return group
+          changed = true
+          return {
+            ...group,
+            messages: [...messages, {
+              id: event.messageId,
+              role: 'bot',
+              memberId: event.memberId,
+              name: event.name,
+              emoji: event.emoji,
+              color: event.color,
+              provider: event.provider,
+              model: event.model,
+              text: '',
+              at: new Date().toISOString(),
+              streaming: true,
+              tools: [],
+            }],
+          }
+        }
+        if (index < 0) return group
+        const target = messages[index]
+        if (event.type === 'delta') {
+          if (target.streaming !== true) return group
+          changed = true
+          const next = { ...target, text: `${target.text ?? ''}${event.text ?? ''}` }
+          return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
+        }
+        if (event.type === 'tool') {
+          if (target.streaming !== true) return group
+          changed = true
+          const next = {
+            ...target,
+            tools: [...(Array.isArray(target.tools) ? target.tools : []), {
+              name: event.tool,
+              ok: event.ok !== false,
+              detail: event.detail ?? '',
+            }],
+          }
+          return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
+        }
+        if (event.type === 'turn-end') {
+          changed = true
+          const next = {
+            ...target,
+            text: event.text ?? target.text,
+            streaming: false,
+            tools: Array.isArray(event.tools) ? event.tools : target.tools,
+            ...event.error === true ? { error: true } : {},
+          }
+          return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
+        }
+        return group
+      })
+      return changed ? { ...data, state: { ...data.state, groups } } : data
+    }
+
+    /** Compose the prompt handed to one Agent member's real DSH session. */
+    function buildAgentPrompt(group, member) {
+      const transcript = (group.messages ?? [])
+        .filter(message => message.role === 'user' || message.role === 'bot')
+        .slice(-40)
+        .map(message => `${message.name}：${String(message.text ?? '').slice(0, 2000)}`)
+        .join('\n')
+        .slice(-18_000)
+      return [
+        `你是群聊「${group.name}」的 Agent 成员「${member.name}」。`,
+        member.persona.length > 0 ? `你的人设：${member.persona}` : '',
+        '你运行在真实 DSH Agent 会话里，拥有当前 profile 启用的完整工具、MCP、子代理和命令能力。',
+        '请以群成员身份回复，并实际使用工具完成任务；不要只给建议。需要的信息先自己查，做完再汇报。',
+        '只输出要发到群里的话，不要写名字前缀，不要解释你是 AI；需要时简短说明你做了什么。',
+        '',
+        '群聊记录：',
+        transcript,
+      ].filter(line => line.length > 0).join('\n')
+    }
+
+    /** One labelled checkbox row used by the advanced group settings. */
+    function ToggleRow({ label, hint, checked, disabled = false, onChange }) {
+      return h('label', { className: disabled ? 'gc-toggle gc-toggle-disabled' : 'gc-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked,
+          disabled,
+          onChange: event => onChange(event.target.checked),
+        }),
+        h('span', { className: 'gc-toggle-copy' },
+          h('strong', {}, label),
+          h('span', { className: 'gc-toggle-hint' }, hint),
+        ),
+      )
+    }
+
+    /** Modal shell shared by the editor and confirmations. */
+    function Modal({ title, onClose, children, footer, width = 640, t }) {
+      useEffect(() => {
+        const onKey = event => {
+          if (event.key === 'Escape') onClose()
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [onClose])
+      return h('div', { className: 'gc-overlay', role: 'presentation' },
+        h('div', {
+          className: 'gc-modal',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': title,
+          style: { width: `min(${width}px, calc(100vw - 48px))` },
+        },
+          h('header', { className: 'gc-modal-head' },
+            h('h2', { className: 'gc-modal-title' }, title),
+            h('button', { type: 'button', className: 'gc-icon-btn', 'aria-label': t ? t('close') : 'Close', onClick: onClose }, h(Glyph, { name: 'close' })),
+          ),
+          h('div', { className: 'gc-modal-body' }, children),
+          footer === undefined ? undefined : h('footer', { className: 'gc-modal-foot' }, footer),
+        ),
+        h('button', { type: 'button', className: 'gc-overlay-dismiss', 'aria-label': t ? t('close') : 'Close', tabIndex: -1, onClick: onClose }),
+      )
+    }
+
+    /** One member editor row. */
+    function MemberRow({ t, member, models, canRemove, onChange, onRemove, onLead }) {
+      const routeValue = `${member.provider}::${member.model}`
+      const available = (models ?? []).some(provider => provider.id === member.provider
+        && (provider.models ?? []).some(model => model.id === member.model))
+      const missingRoute = member.provider.length > 0 && member.model.length > 0 && !available
+      return h('div', { className: member.isAgent === true ? 'gc-member-card gc-member-agent' : 'gc-member-card' },
+        h('div', { className: 'gc-member-row' },
+          h('label', { className: 'gc-field gc-field-emoji' },
+            h('span', { className: 'gc-label' }, t('memberEmoji')),
+            h('input', {
+              className: 'gc-input gc-input-emoji',
+              value: member.emoji,
+              maxLength: 8,
+              onChange: event => onChange({ ...member, emoji: event.target.value }),
+            }),
+          ),
+          h('label', { className: 'gc-field gc-field-name' },
+            h('span', { className: 'gc-label' }, t('memberName')),
+            h('input', {
+              className: 'gc-input',
+              value: member.name,
+              maxLength: 40,
+              placeholder: '小深',
+              onChange: event => onChange({ ...member, name: event.target.value }),
+            }),
+          ),
+          h('label', { className: 'gc-field gc-field-model' },
+            h('span', { className: 'gc-label' }, t('memberModel')),
+            h('select', {
+              className: 'gc-select',
+              value: routeValue,
+              onChange: event => {
+                const [provider, model] = event.target.value.split('::')
+                onChange({ ...member, provider, model })
+              },
+            },
+              (models ?? []).map(provider => h('optgroup', {
+                key: provider.id,
+                label: provider.name,
+              }, (provider.models ?? []).map(model => h('option', {
+                key: `${provider.id}::${model.id}`,
+                value: `${provider.id}::${model.id}`,
+              }, model.name)))),
+              missingRoute ? h('option', { value: routeValue }, `${member.provider} · ${member.model}（不可用）`) : undefined,
+              routeValue === '::' ? h('option', { value: '::' }, t('modelMissing')) : undefined,
+            ),
+          ),
+          h('div', { className: 'gc-member-actions' },
+            member.isAgent === true ? h('span', { className: 'gc-chip gc-chip-agent' }, t('agentBadge')) : undefined,
+            h('button', {
+              type: 'button',
+              className: member.isLead ? 'gc-chip gc-chip-active' : 'gc-chip',
+              onClick: onLead,
+              'aria-pressed': member.isLead === true,
+            }, member.isLead ? t('lead') : t('setLead')),
+            h('button', {
+              type: 'button',
+              className: 'gc-icon-btn gc-danger',
+              disabled: !canRemove,
+              'aria-label': t('removeMember'),
+              title: t('removeMember'),
+              onClick: onRemove,
+            }, h(Glyph, { name: 'trash' })),
+          ),
+        ),
+        h('label', { className: 'gc-field' },
+          h('span', { className: 'gc-label' }, t('memberPersona')),
+          h('textarea', {
+            className: 'gc-textarea gc-persona',
+            rows: 2,
+            maxLength: 4000,
+            value: member.persona,
+            placeholder: t('memberPersonaPlaceholder'),
+            onChange: event => onChange({ ...member, persona: event.target.value }),
+          }),
+        ),
+        h(ToggleRow, {
+          label: t('agentMember'),
+          hint: t('agentMemberHint'),
+          checked: member.isAgent === true,
+          onChange: checked => onChange({ ...member, isAgent: checked, ...checked ? {} : { sessionId: '' } }),
+        }),
+      )
+    }
+
+    /** Editor for creating or updating one room. */
+    function GroupEditor({ t, initial, models, defaultRoot = '', busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
+      const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(initial)))
+      const [error, setError] = useState('')
+      const [saving, setSaving] = useState(false)
+      const editing = initial.id !== undefined
+      const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
+      const close = () => {
+        if (!dirty || window.confirm(t('discardConfirm'))) onCancel()
+      }
+      const update = patch => setDraft(current => ({ ...current, ...patch }))
+      const updateMember = (index, member) => setDraft(current => ({
+        ...current,
+        members: current.members.map((candidate, at) => at === index ? member : candidate),
+      }))
+      const removeMember = index => setDraft(current => {
+        if (current.members.length <= 1) {
+          setError(t('noMembers'))
+          return current
+        }
+        const members = current.members.filter((_member, at) => at !== index)
+        if (!members.some(member => member.isLead)) members[0] = { ...members[0], isLead: true }
+        return { ...current, members }
+      })
+      const makeLead = index => setDraft(current => ({
+        ...current,
+        members: current.members.map((member, at) => ({ ...member, isLead: at === index })),
+      }))
+      const addMember = () => setDraft(current => {
+        if (current.members.length >= 6) {
+          setError(t('maxMembers'))
+          return current
+        }
+        const route = defaultRoute(models, current.members.length)
+        const member = {
+          id: `new-${Date.now()}-${current.members.length}`,
+          name: `机器人 ${current.members.length + 1}`,
+          emoji: '🤖',
+          color: '#6366f1',
+          provider: route.provider,
+          model: route.model,
+          persona: '',
+          isLead: false,
+        }
+        return { ...current, members: [...current.members, member] }
+      })
+      const save = async () => {
+        if (saving || busy) return
+        setError('')
+        if ((models ?? []).length === 0) {
+          setError(t('noModels'))
+          return
+        }
+        if (draft.name.trim().length === 0) { setError(t('nameRequired')); return }
+        const names = new Set()
+        for (const member of draft.members) {
+          const name = member.name.trim()
+          if (name.length === 0) { setError(t('memberNameRequired')); return }
+          if (names.has(name)) { setError(t('duplicateMember')); return }
+          names.add(name)
+        }
+        setSaving(true)
+        try {
+          await onSave({
+            name: draft.name.trim(),
+            mode: draft.mode,
+            leadId: draft.members.find(member => member.isLead)?.id,
+            workspace: draft.workspace ?? '',
+            toolsEnabled: draft.toolsEnabled !== false,
+            allowShell: draft.allowShell === true,
+            botMentions: draft.botMentions !== false,
+            maxBotTurns: draft.maxBotTurns ?? 3,
+            members: draft.members.map(member => ({
+              ...member,
+              name: member.name.trim(),
+              provider: member.provider,
+              model: member.model,
+            })),
+          })
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setSaving(false)
+        }
+      }
+      return h(Modal, {
+        title: editing ? t('settings') : t('newGroup'),
+        onClose: close,
+        width: 700,
+        t,
+        footer: h('div', { className: 'gc-modal-actions' },
+          editing ? h('button', {
+            type: 'button',
+            className: 'gc-btn gc-btn-ghost gc-danger-text',
+            disabled: saving || busy,
+            onClick: () => { if (window.confirm(t('deleteConfirm'))) void onDelete() },
+          }, h(Glyph, { name: 'trash' }), t('delete')) : undefined,
+          editing ? h('button', {
+            type: 'button',
+            className: 'gc-btn gc-btn-ghost',
+            disabled: saving || busy,
+            onClick: () => { if (window.confirm(t('clearConfirm'))) void onClear() },
+          }, t('clear')) : h('span'),
+          h('span', { className: 'gc-spacer' }),
+          h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', disabled: saving || busy, onClick: close }, t('cancel')),
+          h('button', {
+            type: 'button',
+            className: 'gc-btn gc-btn-primary',
+            disabled: saving || busy || (models ?? []).length === 0,
+            onClick: () => { void save() },
+          }, editing ? t('save') : t('create')),
+        ),
+      },
+        serverError.length > 0 ? h('p', { className: 'gc-form-error', role: 'alert' }, serverError) : undefined,
+        error.length > 0 ? h('p', { className: 'gc-form-error', role: 'alert' }, error) : undefined,
+        (models ?? []).length === 0 ? h('p', { className: 'gc-form-warn' }, t('noModels')) : undefined,
+        h('label', { className: 'gc-field' },
+          h('span', { className: 'gc-label' }, t('name')),
+          h('input', {
+            className: 'gc-input gc-input-lg',
+            value: draft.name,
+            maxLength: 60,
+            autoFocus: true,
+            onChange: event => update({ name: event.target.value }),
+          }),
+        ),
+        h('div', { className: 'gc-mode-grid', role: 'radiogroup', 'aria-label': t('mode') },
+          MODES.map(mode => h('button', {
+            key: mode,
+            type: 'button',
+            role: 'radio',
+            'aria-checked': draft.mode === mode,
+            className: draft.mode === mode ? 'gc-mode gc-mode-active' : 'gc-mode',
+            onClick: () => update({ mode }),
+          },
+            h('strong', {}, modeLabel(t, mode)),
+            h('span', {}, t(mode === 'all' ? 'modeAllHint' : mode === 'mention' ? 'modeMentionHint' : 'modeLeadHint')),
+          )),
+        ),
+        h('div', { className: 'gc-advanced' },
+          h('div', { className: 'gc-section-head' },
+            h('span', { className: 'gc-section-title' }, t('advanced')),
+          ),
+          h('label', { className: 'gc-field' },
+            h('span', { className: 'gc-label' }, t('workspace')),
+            h('input', {
+              className: 'gc-input',
+              value: draft.workspace ?? '',
+              placeholder: defaultRoot,
+              onChange: event => update({ workspace: event.target.value }),
+            }),
+            h('span', { className: 'gc-hint' }, t('workspaceHint')),
+          ),
+          h('div', { className: 'gc-toggle-stack' },
+            h(ToggleRow, {
+              label: t('toolsEnabled'),
+              hint: t('toolsEnabledHint'),
+              checked: draft.toolsEnabled !== false,
+              onChange: checked => update({ toolsEnabled: checked, ...checked ? {} : { allowShell: false } }),
+            }),
+            h(ToggleRow, {
+              label: t('allowShell'),
+              hint: t('allowShellHint'),
+              checked: draft.allowShell === true,
+              disabled: draft.toolsEnabled === false,
+              onChange: checked => update({ allowShell: checked }),
+            }),
+            h(ToggleRow, {
+              label: t('botMentions'),
+              hint: t('botMentionsHint'),
+              checked: draft.botMentions !== false,
+              onChange: checked => update({ botMentions: checked }),
+            }),
+          ),
+          h('label', { className: 'gc-field' },
+            h('span', { className: 'gc-label' }, t('maxBotTurns')),
+            h('select', {
+              className: 'gc-select gc-select-small',
+              value: String(draft.maxBotTurns ?? 3),
+              disabled: draft.botMentions === false,
+              onChange: event => update({ maxBotTurns: Number(event.target.value) }),
+            }, [1, 2, 3, 4, 5, 6, 7, 8].map(count => h('option', { key: count, value: String(count) }, String(count)))),
+            h('span', { className: 'gc-hint' }, t('maxBotTurnsHint')),
+          ),
+        ),
+        h('div', { className: 'gc-section-head' },
+          h('span', { className: 'gc-section-title' }, t('members')),
+          h('button', {
+            type: 'button',
+            className: 'gc-btn gc-btn-ghost gc-btn-sm',
+            disabled: draft.members.length >= 6,
+            title: draft.members.length >= 6 ? t('maxMembers') : undefined,
+            onClick: addMember,
+          }, h(Glyph, { name: 'plus' }), t('addMember')),
+        ),
+        draft.members.map((member, index) => h(MemberRow, {
+          key: member.id ?? index,
+          t,
+          member,
+          models,
+          canRemove: draft.members.length > 1,
+          onChange: next => updateMember(index, next),
+          onRemove: () => removeMember(index),
+          onLead: () => makeLead(index),
+        })),
+        h('p', { className: 'gc-hint' }, t('tokens')),
+        h('p', { className: 'gc-hint' }, t('createHint')),
+      )
+    }
+
+    /** One transcript row. */
+    function MessageRow({ t, message, models, onReview }) {
+      if (message.agentLog === true || message.role === 'log') {
+        return h('section', { className: message.status === 'error' ? 'gc-log gc-log-error' : 'gc-log' },
+          h('div', { className: 'gc-log-head' },
+            h('span', { className: 'gc-log-badge' }, '⚙️ Agent'),
+            h('strong', { className: 'gc-log-title' }, message.name),
+            message.status === 'running'
+              ? h('span', { className: 'gc-log-status' }, t('agentRunning'))
+              : h('span', { className: 'gc-log-status' }, message.status === 'error' ? t('toolFailed') : 'done'),
+            onReview === undefined ? undefined : h('button', {
+              type: 'button',
+              className: 'gc-link gc-review-link',
+              onClick: () => onReview(message),
+            }, t('review')),
+          ),
+          h('pre', { className: 'gc-log-body' }, (message.text ?? '').length > 0 ? message.text : t('agentRunning')),
+        )
+      }
+      if (message.role === 'system') {
+        return h('div', { className: 'gc-system' }, h('span', {}, message.text))
+      }
+      const mine = message.role === 'user'
+      const streaming = message.streaming === true
+      const tools = Array.isArray(message.tools) ? message.tools : []
+      return h('article', { className: mine ? 'gc-msg gc-msg-mine' : 'gc-msg' },
+        h(Avatar, { emoji: message.emoji, color: mine ? '#2563eb' : message.color, size: 30 }),
+        h('div', { className: 'gc-msg-main' },
+          h('div', { className: 'gc-msg-head' },
+            h('span', { className: 'gc-msg-name' }, mine ? t('you') : message.name),
+            mine ? undefined : h('span', { className: 'gc-msg-model' }, modelLabel(models, message.provider, message.model)),
+            h('time', { className: 'gc-msg-time', dateTime: message.at }, clock(message.at)),
+          ),
+          h('div', { className: message.error === true ? 'gc-bubble gc-bubble-error' : streaming ? 'gc-bubble gc-bubble-streaming' : 'gc-bubble' },
+            (message.text ?? '').length > 0
+              ? message.text
+              : streaming
+                ? h('span', { className: 'gc-thinking', 'aria-label': t('streaming') }, h('i'), h('i'), h('i'))
+                : '',
+            streaming && (message.text ?? '').length > 0 ? h('span', { className: 'gc-caret', 'aria-hidden': true }) : undefined,
+          ),
+          tools.length > 0 ? h('div', { className: 'gc-tools' },
+            tools.map((tool, index) => h('span', {
+              key: `${tool.name}-${index}`,
+              className: tool.ok === false ? 'gc-tool gc-tool-error' : 'gc-tool',
+              title: tool.detail ?? '',
+            }, `${tool.ok === false ? '⚠' : '🔧'} ${tool.name}${tool.detail ? ` · ${tool.detail}` : ''}`)),
+          ) : undefined,
+        ),
+      )
+    }
+
+    /** The whole panel: room list, transcript, composer and settings. */
+    function GroupChatPanel(props) {
+      const t = props.t
+      const [data, setData] = useState(undefined)
+      const [selectedId, setSelectedId] = useState(undefined)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [sending, setSending] = useState(false)
+      const [sendingGroupId, setSendingGroupId] = useState(undefined)
+      const [agentPending, setAgentPending] = useState([])
+      const [typingNames, setTypingNames] = useState([])
+      const [mentionIndex, setMentionIndex] = useState(0)
+      const [draft, setDraft] = useState('')
+      const [editor, setEditor] = useState(undefined)
+      const [editorError, setEditorError] = useState('')
+      const [busyAction, setBusyAction] = useState('')
+      const scrollRef = useRef(null)
+      const inputRef = useRef(null)
+
+      const models = data?.models ?? []
+      const groups = data?.state?.groups ?? []
+      const group = groups.find(candidate => candidate.id === selectedId)
+      const agentLogs = group === undefined
+        ? []
+        : group.messages.filter(message => message.agentLog === true || message.role === 'log')
+      const visibleMessages = group === undefined
+        ? []
+        : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
+
+      /** Read the Host state and keep the current selection when possible. */
+      const refresh = useCallback(async () => {
+        try {
+          const payload = await api({ action: 'state' })
+          setData(payload)
+          setError('')
+          setSelectedId(current => {
+            if (payload.state.groups.some(candidate => candidate.id === current)) return current
+            return payload.state.groups[0]?.id
+          })
+          return payload
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+          return undefined
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      useEffect(() => { void refresh() }, [refresh])
+
+      useEffect(() => {
+        let source
+        try {
+          source = new EventSource('/group-chat/events')
+        } catch {
+          return undefined
+        }
+        const onChat = event => {
+          try {
+            const payload = JSON.parse(event.data)
+            if (payload.type === 'agent-end' && payload.memberId !== undefined) {
+              setAgentPending(current => current.filter(id => id !== payload.memberId))
+              void refresh()
+            }
+            setData(current => applyStreamEvent(current, payload))
+          } catch {
+            // A malformed event is ignored; the next POST state is authoritative.
+          }
+        }
+        source.addEventListener('chat', onChat)
+        return () => {
+          source.removeEventListener('chat', onChat)
+          source.close()
+        }
+      }, [])
+
+      useEffect(() => {
+        const element = scrollRef.current
+        if (element !== null) element.scrollTop = element.scrollHeight
+      }, [group?.messages.length, sending, selectedId])
+
+      useEffect(() => {
+        setDraft('')
+      }, [selectedId])
+
+      const mentionMatch = /(?:^|[^\s@])@([^\s@]*)$/.exec(draft)
+      const mentionQuery = mentionMatch === null ? undefined : mentionMatch[1]
+      const mentionCandidates = useMemo(() => {
+        if (mentionQuery === undefined || group === undefined) return []
+        const query = mentionQuery.toLowerCase()
+        return group.members.filter(member => member.name.toLowerCase().includes(query))
+      }, [mentionQuery, group])
+
+      useEffect(() => {
+        setMentionIndex(0)
+      }, [mentionQuery])
+
+      /** Append the optimistic user bubble while the Host answers. */
+      const optimistic = (room, text) => {
+        const message = {
+          id: `local-${Date.now()}`,
+          role: 'user',
+          name: t('you'),
+          emoji: '🙂',
+          text,
+          at: new Date().toISOString(),
+        }
+        setData(current => current === undefined ? current : {
+          ...current,
+          state: {
+            ...current.state,
+            groups: current.state.groups.map(candidate => candidate.id === room.id
+              ? { ...candidate, messages: [...candidate.messages, message] }
+              : candidate),
+          },
+        })
+      }
+
+      const send = async () => {
+        if (group === undefined || sending || agentPending.length > 0) return
+        const text = draft.trim()
+        if (text.length === 0) return
+        const mentions = mentionedMembers(text, group.members).map(member => member.id)
+        if (group.mode === 'mention' && mentions.length === 0) {
+          setError(t('mentionRequired'))
+          return
+        }
+        const responders = mentions.length > 0
+          ? group.members.filter(member => mentions.includes(member.id))
+          : group.mode === 'all'
+            ? group.members
+            : group.mode === 'mention'
+              ? []
+              : [group.members.find(member => member.isLead) ?? group.members[0]]
+        const agentMembers = responders.filter(member => member !== undefined && member.isAgent === true)
+        setError('')
+        setSending(true)
+        setSendingGroupId(group.id)
+        setDraft('')
+        optimistic(group, text)
+        setTypingNames(responders.filter(member => member !== undefined && member.isAgent !== true).map(member => member.name))
+        try {
+          const payload = await api({ action: 'send', groupId: group.id, text, mentions })
+          setData(payload)
+          const room = payload.state.groups.find(candidate => candidate.id === group.id)
+          if (room !== undefined) {
+            for (const member of agentMembers) {
+              setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
+              const prompt = buildAgentPrompt(room, member)
+              void (async () => {
+                try {
+                  const bound = await props.ensureAgentSession(room, member)
+                  if (bound.payload !== undefined) {
+                    setData(current => current === undefined ? current : {
+                      ...current,
+                      state: bound.payload.state,
+                      models: bound.payload.models ?? current.models,
+                    })
+                  }
+                  await props.runAgentTurn(room, member, bound.sessionId, prompt)
+                } catch (failure) {
+                  setError(failure instanceof Error ? failure.message : String(failure))
+                  setAgentPending(current => current.filter(id => id !== member.id))
+                }
+              })()
+            }
+          }
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+          const payload = await refresh()
+          const room = payload?.state.groups.find(candidate => candidate.id === group.id)
+          const lastUser = room === undefined
+            ? undefined
+            : [...room.messages].reverse().find(message => message.role === 'user')
+          if (lastUser?.text !== text) setDraft(text)
+        } finally {
+          setSending(false)
+          setSendingGroupId(undefined)
+          setTypingNames([])
+          inputRef.current?.focus()
+        }
+      }
+
+      const stop = async () => {
+        if (group === undefined) return
+        try {
+          await api({ action: 'stop', groupId: group.id })
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      const reviewRun = message => {
+        if (group === undefined) return
+        const normalMembers = group.members.filter(member => member.isAgent !== true)
+        const mentions = normalMembers.map(member => `@${member.name}`).join(' ')
+        const subject = String(message.name ?? 'Agent').replace(/ 执行过程$/, '')
+        setDraft(`${mentions.length > 0 ? `${mentions} ` : ''}请检查 ${subject} 的执行过程，指出问题、风险或遗漏；不要重复执行。`)
+        inputRef.current?.focus()
+      }
+
+
+
+
+
+      const openCreate = () => {
+        setEditorError('')
+        const chinese = String(navigator.language ?? '').toLowerCase().startsWith('zh')
+        const first = defaultRoute(models, 0)
+        const second = defaultRoute(models, 1)
+        setEditor({
+          mode: 'create',
+          initial: {
+            name: chinese ? '新群聊' : 'New group',
+            mode: 'lead',
+            workspace: data?.defaultRoot ?? '',
+            toolsEnabled: true,
+            allowShell: false,
+            botMentions: true,
+            maxBotTurns: 3,
+            members: [
+              {
+                id: 'new-a', name: chinese ? '小深' : 'Alex', emoji: '🐳', color: '#3b82f6',
+                provider: first.provider, model: first.model, isLead: true,
+                isAgent: false, sessionId: '',
+                persona: chinese
+                  ? '理性、直接，擅长把复杂问题拆成可执行的步骤。'
+                  : 'Pragmatic and direct; turns messy problems into concrete next steps.',
+              },
+              {
+                id: 'new-b', name: chinese ? '小析' : 'Sam', emoji: '🦊', color: '#8b5cf6',
+                provider: second.provider, model: second.model, isLead: false,
+                isAgent: false, sessionId: '',
+                persona: chinese
+                  ? '怀疑派，喜欢指出风险和反例，但会给替代方案。'
+                  : 'Skeptical; spots risks and counterexamples, but always offers an alternative.',
+              },
+            ],
+          },
+        })
+      }
+
+      const openEdit = () => {
+        if (group === undefined) return
+        setEditorError('')
+        setEditor({
+          mode: 'edit',
+          initial: {
+            id: group.id,
+            name: group.name,
+            mode: group.mode,
+            workspace: group.workspace ?? '',
+            toolsEnabled: group.toolsEnabled !== false,
+            allowShell: group.allowShell === true,
+            botMentions: group.botMentions !== false,
+            maxBotTurns: group.maxBotTurns ?? 3,
+            members: group.members.map(member => ({ ...member })),
+          },
+        })
+      }
+
+      const saveEditor = async input => {
+        if (editor === undefined) return
+        setBusyAction('save')
+        try {
+          const payload = editor.mode === 'create'
+            ? await api({ action: 'create', group: input })
+            : await api({ action: 'update', groupId: editor.initial.id, group: input })
+          setData(payload)
+          setSelectedId(payload.groupId)
+          setEditor(undefined)
+        } catch (failure) {
+          throw failure
+        } finally {
+          setBusyAction('')
+        }
+      }
+
+      const deleteGroup = async () => {
+        if (group === undefined) return
+        setBusyAction('delete')
+        try {
+          const payload = await api({ action: 'delete', groupId: group.id })
+          setData(payload)
+          setSelectedId(payload.state.groups[0]?.id)
+          setEditor(undefined)
+        } catch (failure) {
+          setEditorError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setBusyAction('')
+        }
+      }
+
+      const clearGroup = async () => {
+        if (group === undefined) return
+        setBusyAction('clear')
+        try {
+          const payload = await api({ action: 'clear', groupId: group.id })
+          setData(payload)
+        } catch (failure) {
+          setEditorError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setBusyAction('')
+        }
+      }
+
+      const selectMention = member => {
+        setDraft(current => applyMention(current, member.name))
+        inputRef.current?.focus()
+      }
+
+      const onComposerKey = event => {
+        if (mentionCandidates.length > 0) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setMentionIndex(current => (current + 1) % mentionCandidates.length)
+            return
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            setMentionIndex(current => (current - 1 + mentionCandidates.length) % mentionCandidates.length)
+            return
+          }
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            setDraft(current => current.replace(/@([^\s@]*)$/, ''))
+            return
+          }
+          if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault()
+            const member = mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]
+            if (member !== undefined) selectMention(member)
+            return
+          }
+        }
+        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          void send()
+        }
+      }
+
+      if (loading) {
+        return h(React.Fragment, {},
+          h('style', {}, CSS),
+          h('div', { className: 'gc-root gc-root-center' },
+            h('div', { className: 'gc-spinner', 'aria-label': t('loading') }),
+            h('p', { className: 'gc-muted' }, t('loading')),
+          ),
+        )
+      }
+
+      if (data === undefined) {
+        return h(React.Fragment, {},
+          h('style', {}, CSS),
+          h('div', { className: 'gc-root gc-root-center' },
+            h('p', { className: 'gc-muted', role: 'alert' }, error.length > 0 ? error : t('error')),
+            h('button', { type: 'button', className: 'gc-btn gc-btn-primary', onClick: () => { void refresh() } }, t('retry')),
+          ),
+        )
+      }
+
+      return h('div', { className: 'gc-root' },
+        h('style', {}, CSS),
+        h('aside', { className: 'gc-side' },
+          h('div', { className: 'gc-side-head' },
+            h('div', {},
+              h('h1', { className: 'gc-brand' }, t('title')),
+              h('p', { className: 'gc-brand-sub' }, t('subtitle')),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'gc-icon-btn',
+              'aria-label': t('refresh'),
+              title: t('refresh'),
+              onClick: () => { void refresh() },
+            }, h(Glyph, { name: 'refresh' })),
+          ),
+          h('button', { type: 'button', className: 'gc-new', onClick: openCreate },
+            h(Glyph, { name: 'plus', size: 18 }), t('newGroup')),
+          h('div', { className: 'gc-room-list', 'aria-label': t('title') },
+            groups.length === 0
+              ? h('p', { className: 'gc-list-empty' }, t('emptyTitle'))
+              : groups.map(room => {
+                const last = room.messages[room.messages.length - 1]
+                return h('button', {
+                  key: room.id,
+                  type: 'button',
+                  'aria-current': room.id === selectedId ? 'page' : undefined,
+                  className: room.id === selectedId ? 'gc-room gc-room-active' : 'gc-room',
+                  onClick: () => setSelectedId(room.id),
+                },
+                  h('span', { className: 'gc-room-avatar' },
+                    room.members.slice(0, 3).map(member => h(Avatar, {
+                      key: member.id, emoji: member.emoji, color: member.color, size: 26,
+                    }))),
+                  h('span', { className: 'gc-room-text' },
+                    h('span', { className: 'gc-room-name' }, room.name),
+                    h('span', { className: 'gc-room-last' }, last === undefined ? t('emptyChat') : `${last.name}：${last.text}`),
+                  ),
+                )
+              }),
+          ),
+          h('p', { className: 'gc-side-foot' }, t('tokens')),
+        ),
+        h('main', { className: 'gc-main' },
+          group === undefined
+            ? h('div', { className: 'gc-empty' },
+              h('div', { className: 'gc-empty-art' }, h(Glyph, { name: 'chat', size: 64 })),
+              h('h2', {}, t('emptyTitle')),
+              h('p', {}, t('emptyBody')),
+              h('button', { type: 'button', className: 'gc-btn gc-btn-primary', onClick: openCreate },
+                h(Glyph, { name: 'plus' }), t('newGroup')),
+            )
+            : h(React.Fragment, {},
+              h('header', { className: 'gc-head' },
+                h('div', { className: 'gc-head-main' },
+                  h('h2', { className: 'gc-head-title' }, group.name),
+                  h('div', { className: 'gc-head-meta' },
+                    h('span', { className: 'gc-mode-badge' }, modeLabel(t, group.mode)),
+                    group.toolsEnabled ? h('span', { className: 'gc-mode-badge gc-badge-tool' }, t('toolsBadge')) : undefined,
+                    group.allowShell ? h('span', { className: 'gc-mode-badge gc-badge-tool' }, t('shellBadge')) : undefined,
+                    group.botMentions ? h('span', { className: 'gc-mode-badge gc-badge-tool' }, t('mentionsBadge')) : undefined,
+                    group.members.some(member => member.isAgent === true)
+                      ? h('span', { className: 'gc-mode-badge gc-badge-agent' }, `${t('agentBadge')} ${group.members.filter(member => member.isAgent === true).length}`)
+                      : undefined,
+                    h('span', { className: 'gc-dot' }),
+                    h('span', {}, `${group.members.length} ${t('members')}`),
+                    h('span', { className: 'gc-dot' }),
+                    h('span', {}, `${t('lead')}：${(group.members.find(member => member.isLead) ?? group.members[0]).name}`),
+                    h('span', { className: 'gc-head-people' },
+                      group.members.map(member => h(Avatar, {
+                        key: member.id, emoji: member.emoji, color: member.color, size: 22,
+                      }))),
+                  ),
+                ),
+                h('div', { className: 'gc-head-actions' },
+                  h('button', { type: 'button', className: 'gc-icon-btn', 'aria-label': t('refresh'), title: t('refresh'), onClick: () => { void refresh() } }, h(Glyph, { name: 'refresh' })),
+                  h('button', { type: 'button', className: 'gc-icon-btn', 'aria-label': t('settings'), title: t('settings'), onClick: openEdit }, h(Glyph, { name: 'settings' })),
+                ),
+              ),
+              error.length > 0 ? h('div', { className: 'gc-error', role: 'alert' },
+                h('span', {}, error),
+                h('button', { type: 'button', className: 'gc-link', 'aria-label': t('close'), onClick: () => setError('') }, '×'),
+              ) : undefined,
+              h('div', { className: 'gc-transcript', ref: scrollRef, role: 'log', 'aria-live': 'polite' },
+                visibleMessages.length === 0
+                  ? h('div', { className: 'gc-chat-empty' },
+                    h('p', {}, t('emptyChat')),
+                    h('div', { className: 'gc-suggestions' },
+                      group.members.map(member => h('button', {
+                        key: member.id,
+                        type: 'button',
+                        className: 'gc-suggestion',
+                        onClick: () => { setDraft(`@${member.name} `); inputRef.current?.focus() },
+                      }, `@${member.name}`)),
+                    ),
+                  )
+                  : visibleMessages.map(message => h(MessageRow, {
+                    key: message.id, t, message, models, onReview: reviewRun,
+                  })),
+                agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
+                  h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
+                  agentLogs.map(log => h(MessageRow, {
+                    key: log.id, t, message: log, models, onReview: reviewRun,
+                  })),
+                ) : undefined,
+                sending && sendingGroupId === group.id ? h('div', { className: 'gc-typing' },
+                  h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
+                  h('span', {}, `${(typingNames.length > 0 ? typingNames : group.members.slice(0, 1).map(member => member.name)).join('、')} ${t('sending')}…`),
+                ) : undefined,
+                agentPending.length > 0 ? h('div', { className: 'gc-typing' },
+                  h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
+                  h('span', {}, `${group.members.filter(member => agentPending.includes(member.id)).map(member => member.name).join('、')} ${t('agentRunning')}…`),
+                ) : undefined,
+              ),
+              h('div', { className: 'gc-composer-wrap' },
+                mentionCandidates.length > 0 ? h('div', { className: 'gc-mention-pop', role: 'listbox', id: 'gc-mention-list', 'aria-label': t('mentionTitle') },
+                  mentionCandidates.map((member, index) => h('button', {
+                    key: member.id,
+                    id: `gc-mention-${member.id}`,
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': index === Math.min(mentionIndex, mentionCandidates.length - 1),
+                    className: index === Math.min(mentionIndex, mentionCandidates.length - 1) ? 'gc-mention-row gc-mention-active' : 'gc-mention-row',
+                    onClick: () => selectMention(member),
+                  },
+                    h(Avatar, { emoji: member.emoji, color: member.color, size: 24 }),
+                    h('span', { className: 'gc-mention-name' }, member.name),
+                    h('span', { className: 'gc-mention-model' }, modelLabel(models, member.provider, member.model)),
+                  )),
+                ) : undefined,
+                h('div', { className: 'gc-composer' },
+                  h('textarea', {
+                    ref: inputRef,
+                    className: 'gc-composer-input',
+                    rows: 2,
+                    value: draft,
+                    placeholder: t('placeholder'),
+                    onChange: event => setDraft(event.target.value),
+                    onKeyDown: onComposerKey,
+                    'aria-label': t('placeholder'),
+                    'aria-autocomplete': 'list',
+                    'aria-expanded': mentionCandidates.length > 0,
+                    'aria-controls': mentionCandidates.length > 0 ? 'gc-mention-list' : undefined,
+                    'aria-activedescendant': mentionCandidates.length > 0
+                      ? `gc-mention-${mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]?.id}`
+                      : undefined,
+                  }),
+                  h('div', { className: 'gc-composer-bar' },
+                    h('span', { className: 'gc-composer-hint' }, 'Enter ↵'),
+                    h('div', { className: 'gc-composer-actions' },
+                      sending ? h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void stop() } },
+                        h(Glyph, { name: 'stop' }), t('stop')) : undefined,
+                      h('button', {
+                        type: 'button',
+                        className: 'gc-btn gc-btn-primary',
+                        disabled: sending || agentPending.length > 0 || draft.trim().length === 0,
+                        onClick: () => { void send() },
+                      }, h(Glyph, { name: 'send' }), t('send')),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ),
+        editor === undefined ? undefined : h(GroupEditor, {
+          t,
+          initial: editor.initial,
+          models,
+          defaultRoot: data?.defaultRoot ?? '',
+          busy: busyAction !== '',
+          serverError: editorError,
+          onCancel: () => setEditor(undefined),
+          onSave: saveEditor,
+          onDelete: deleteGroup,
+          onClear: clearGroup,
+        }),
+      )
+    }
+
+    /** Sidebar icon shown beside the panel entry. */
+    function GroupChatIcon() {
+      return h('svg', {
+        viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, style: { display: 'block' },
+      },
+        h('path', { d: 'M21 11.5a8 8 0 01-8 8H7l-4 2 1.2-4.2A8 8 0 018 4h5a8 8 0 018 7.5z' }),
+        h('path', { d: 'M8.5 10h7M8.5 13.5h4' }),
+      )
+    }
+
+    const CSS = `
+      .gc-root { display: flex; height: 100%; width: 100%; min-height: 0; background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #1f2328); font-size: var(--dsh-content-font-size, 13px); }
+      .gc-root * { box-sizing: border-box; }
+      .gc-root-center { flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
+      .gc-side { width: 268px; flex: none; display: flex; flex-direction: column; min-height: 0; padding: 18px 12px 10px; border-right: 1px solid var(--dsw-alias-border-l1, #e5e7eb); background: var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base, #fafafa)); }
+      .gc-side-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 0 6px 14px; }
+      .gc-brand { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: .01em; }
+      .gc-brand-sub { margin: 5px 0 0; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-new { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #1f2328); font: inherit; font-weight: 600; cursor: pointer; }
+      .gc-new:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-room-list { display: flex; flex-direction: column; gap: 2px; margin-top: 12px; overflow: auto; min-height: 0; }
+      .gc-list-empty { margin: 12px 6px; color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; }
+      .gc-room { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: inherit; text-align: left; font: inherit; cursor: pointer; }
+      .gc-room:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-room-active { background: var(--dsw-alias-card-fill-hover, #eceff3); }
+      .gc-room-avatar { position: relative; display: flex; flex: none; width: 34px; height: 28px; }
+      .gc-room-avatar .gc-avatar { position: absolute; top: 0; box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff); }
+      .gc-room-avatar .gc-avatar:nth-child(2) { left: 9px; }
+      .gc-room-avatar .gc-avatar:nth-child(3) { left: 18px; }
+      .gc-room-text { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+      .gc-room-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gc-room-last { font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 178px; }
+      .gc-side-foot { margin: auto 6px 0; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+      .gc-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e5e7eb); }
+      .gc-head-main { min-width: 0; }
+      .gc-head-title { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gc-head-meta { display: flex; align-items: center; gap: 7px; margin-top: 5px; font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-head-people { display: flex; gap: 2px; margin-left: 4px; }
+      .gc-head-people .gc-avatar { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff); }
+      .gc-head-actions { display: flex; gap: 4px; flex: none; }
+      .gc-mode-badge { padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-secondary, #5b6068); font-size: 10px; font-weight: 600; }
+      .gc-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--dsw-alias-label-tertiary, #b6bac0); }
+      .gc-transcript { flex: 1; min-height: 0; overflow: auto; padding: 20px 22px 8px; display: flex; flex-direction: column; gap: 14px; }
+      .gc-msg { display: flex; gap: 10px; align-items: flex-start; max-width: 100%; }
+      .gc-msg-mine { flex-direction: row-reverse; }
+      .gc-msg-main { display: flex; flex-direction: column; gap: 4px; max-width: min(680px, 82%); }
+      .gc-msg-mine .gc-msg-main { align-items: flex-end; }
+      .gc-msg-head { display: flex; align-items: baseline; gap: 7px; font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-msg-name { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-msg-model { font-size: 10px; color: var(--dsw-alias-label-tertiary, #9aa0a8); }
+      .gc-msg-time { font-size: 10px; color: var(--dsw-alias-label-caption, #a8adb5); }
+      .gc-bubble { padding: 9px 12px; border-radius: 12px; border-top-left-radius: 3px; background: var(--dsw-alias-card-fill, #f4f5f7); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .gc-msg-mine .gc-bubble { border-top-left-radius: 12px; border-top-right-radius: 3px; background: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-label-primary-foreground, #fff); }
+      .gc-bubble-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 10%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 30%, transparent); }
+      .gc-system { align-self: center; max-width: 80%; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; text-align: center; }
+      .gc-chat-empty { margin: auto; text-align: center; color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; }
+      .gc-suggestions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
+      .gc-suggestion { padding: 4px 9px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); font: inherit; font-size: 11px; cursor: pointer; }
+      .gc-suggestion:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-composer-wrap { position: relative; padding: 10px 18px 16px; }
+      .gc-composer { border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #fff); padding: 8px 8px 6px 12px; box-shadow: 0 1px 2px rgba(0,0,0,.03); }
+      .gc-composer:focus-within { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-composer-input { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; line-height: 1.55; min-height: 44px; max-height: 180px; }
+      .gc-composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
+      .gc-composer-hint { font-size: 10px; color: var(--dsw-alias-label-caption, #a8adb5); }
+      .gc-composer-actions { display: flex; align-items: center; gap: 6px; }
+      .gc-mention-pop { position: absolute; left: 18px; right: 18px; bottom: calc(100% - 2px); max-height: 220px; overflow: auto; padding: 5px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 10px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,.14)); z-index: 3; }
+      .gc-mention-row { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px 8px; border: 0; border-radius: 7px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+      .gc-mention-row:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-mention-active { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-mention-name { font-weight: 600; }
+      .gc-mention-model { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-typing { display: flex; align-items: center; gap: 9px; padding: 2px 2px; font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-typing-dots { display: inline-flex; gap: 3px; }
+      .gc-typing-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: gc-blink 1.1s infinite ease-in-out; }
+      .gc-typing-dots i:nth-child(2) { animation-delay: .15s; }
+      .gc-typing-dots i:nth-child(3) { animation-delay: .3s; }
+      @keyframes gc-blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+      .gc-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 18px 0; padding: 7px 10px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 8%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); font-size: 11px; }
+      .gc-link { border: 0; background: transparent; color: inherit; font-size: 15px; cursor: pointer; padding: 0 3px; }
+      .gc-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 40px; text-align: center; }
+      .gc-empty-art { width: 92px; height: 92px; display: grid; place-items: center; border-radius: 26px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-empty h2 { margin: 4px 0 0; font-size: 17px; font-weight: 650; }
+      .gc-empty p { margin: 0; max-width: 430px; color: var(--dsw-alias-label-tertiary, #8a8f98); line-height: 1.7; font-size: 12px; }
+      .gc-avatar { display: inline-grid; place-items: center; flex: none; border-radius: 50%; background: color-mix(in srgb, currentColor 12%, transparent); border: 1.5px solid #8b8b8b; overflow: hidden; line-height: 1; }
+      .gc-icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); cursor: pointer; }
+      .gc-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-icon-btn:disabled { opacity: .35; cursor: default; }
+      .gc-danger { color: var(--dsw-alias-state-error-primary, #d93025); }
+      .gc-danger-text { color: var(--dsw-alias-state-error-primary, #d93025); }
+      .gc-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+      .gc-btn-sm { height: 26px; padding: 0 9px; font-size: 11px; }
+      .gc-btn-primary { background: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-label-primary-foreground, #fff); }
+      .gc-btn-primary:hover { filter: brightness(1.06); }
+      .gc-btn-primary:disabled { opacity: .45; cursor: default; filter: none; }
+      .gc-btn-ghost { border-color: var(--dsw-alias-border-l2, #d8dbe0); background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-btn-ghost:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-spinner { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--dsw-alias-border-l2, #d8dbe0); border-top-color: var(--dsw-alias-state-business-primary, #2563eb); animation: gc-spin .8s linear infinite; }
+      @keyframes gc-spin { to { transform: rotate(360deg); } }
+      .gc-muted { color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; }
+      .gc-overlay { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; background: var(--dsw-alias-bg-mask-1, color-mix(in srgb, #000 38%, transparent)); backdrop-filter: var(--dsw-mask-blur, blur(2px)); padding: calc(24px + var(--dsh-frame-chrome-top, 0px)); }
+      .gc-overlay-dismiss { position: absolute; inset: 0; border: 0; background: transparent; cursor: default; }
+      .gc-modal { position: relative; z-index: 1; max-height: calc(100vh - 64px); display: flex; flex-direction: column; border-radius: 14px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: var(--dsw-elevation-prominent, 0 24px 64px rgba(0,0,0,.24)); }
+      .gc-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 18px 12px; }
+      .gc-modal-title { margin: 0; font-size: 15px; font-weight: 650; }
+      .gc-modal-body { overflow: auto; padding: 0 18px 8px; display: flex; flex-direction: column; gap: 10px; }
+      .gc-modal-foot { padding: 10px 18px 15px; border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); }
+      .gc-modal-actions { display: flex; align-items: center; gap: 7px; }
+      .gc-spacer { flex: 1; }
+      .gc-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+      .gc-label { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-input, .gc-select, .gc-textarea { width: 100%; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 7px; background: var(--dsw-alias-bg-base, #fff); color: inherit; font: inherit; font-size: 12px; padding: 7px 9px; outline: 0; }
+      .gc-input:focus, .gc-select:focus, .gc-textarea:focus { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-input-lg { height: 36px; font-size: 14px; font-weight: 600; }
+      .gc-textarea { resize: vertical; line-height: 1.55; }
+      .gc-persona { min-height: 54px; }
+      .gc-form-error { margin: 0; padding: 7px 9px; border-radius: 7px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 9%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); font-size: 11px; }
+      .gc-form-warn { margin: 0; padding: 7px 9px; border-radius: 7px; background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #a15c00) 10%, transparent); color: var(--dsw-alias-state-warn-label, #a15c00); font-size: 11px; }
+      .gc-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+      .gc-mode { display: flex; flex-direction: column; gap: 3px; padding: 9px 10px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 9px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+      .gc-mode strong { font-size: 12px; }
+      .gc-mode span { font-size: 10px; color: var(--dsw-alias-label-tertiary, #8a8f98); line-height: 1.45; }
+      .gc-mode-active { border-color: var(--dsw-alias-state-business-primary, #2563eb); box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #2563eb) inset; background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 6%, transparent); }
+      .gc-advanced { display: flex; flex-direction: column; gap: 9px; margin-top: 4px; padding: 11px; border: 1px solid var(--dsw-alias-border-l1, #e5e7eb); border-radius: 10px; background: var(--dsw-alias-card-fill, #fafbfc); }
+      .gc-toggle-stack { display: flex; flex-direction: column; gap: 2px; }
+      .gc-toggle { display: flex; align-items: flex-start; gap: 9px; padding: 6px 4px; border-radius: 7px; cursor: pointer; }
+      .gc-toggle:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
+      .gc-toggle input { margin: 2px 0 0; width: 15px; height: 15px; accent-color: var(--dsw-alias-state-business-primary, #2563eb); flex: none; }
+      .gc-toggle-disabled { opacity: .5; cursor: default; }
+      .gc-toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+      .gc-toggle-copy strong { font-size: 12px; font-weight: 600; }
+      .gc-toggle-hint { font-size: 10px; line-height: 1.45; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-select-small { width: 72px; }
+      .gc-badge-tool { background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 9%, transparent); color: var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-bubble-streaming { border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); }
+      .gc-caret { display: inline-block; width: 6px; height: 14px; margin-left: 2px; vertical-align: -2px; border-radius: 1px; background: currentColor; opacity: .65; animation: gc-caret 1s step-end infinite; }
+      @keyframes gc-caret { 50% { opacity: 0; } }
+      .gc-thinking { display: inline-flex; gap: 3px; align-items: center; padding: 2px 0; }
+      .gc-thinking i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .4; animation: gc-blink 1.1s infinite ease-in-out; }
+      .gc-thinking i:nth-child(2) { animation-delay: .15s; }
+      .gc-thinking i:nth-child(3) { animation-delay: .3s; }
+      .gc-tools { display: flex; flex-wrap: wrap; gap: 4px; }
+      .gc-tool { display: inline-flex; align-items: center; max-width: 100%; padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gc-tool-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 9%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); }
+      .gc-log { align-self: stretch; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 10px; background: var(--dsw-alias-card-fill, #f7f8fa); overflow: hidden; }
+      .gc-log-stack { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l2, #d8dbe0); }
+      .gc-log-stack-head { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-log-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 35%, transparent); }
+      .gc-log-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 11px; }
+      .gc-log-badge { padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, #8b5cf6 13%, transparent); color: #7c3aed; font-size: 10px; font-weight: 600; }
+      .gc-log-title { font-weight: 600; color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-log-status { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-review-link { margin-left: 6px; font-size: 10px; color: var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-log-body { margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary, #5b6068); font-family: var(--dsw-font-family-code, ui-monospace, monospace); }
+      .gc-section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
+      .gc-section-title { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      .gc-member-card { display: flex; flex-direction: column; gap: 8px; padding: 11px; border: 1px solid var(--dsw-alias-border-l1, #e5e7eb); border-radius: 10px; background: var(--dsw-alias-card-fill, #fafbfc); }
+      .gc-member-agent { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 45%, var(--dsw-alias-border-l1, #e5e7eb)); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 4%, var(--dsw-alias-card-fill, #fafbfc)); }
+      .gc-chip-agent { border-color: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-state-business-primary, #2563eb); }
+      .gc-badge-agent { background: color-mix(in srgb, #8b5cf6 12%, transparent); color: #7c3aed; }
+      .gc-member-row { display: grid; grid-template-columns: 64px minmax(100px, 1fr) minmax(130px, 1.2fr) auto; gap: 8px; align-items: end; }
+      .gc-field-emoji { width: 64px; }
+      .gc-input-emoji { text-align: center; font-size: 17px; padding: 5px 4px; }
+      .gc-member-actions { display: flex; align-items: center; gap: 3px; padding-bottom: 1px; }
+      .gc-chip { height: 26px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-tertiary, #8a8f98); font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+      .gc-chip-active { border-color: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-state-business-primary, #2563eb); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 8%, transparent); }
+      .gc-hint { margin: 0; font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, #8a8f98); }
+      @media (pointer: coarse) {
+        .gc-input, .gc-select, .gc-textarea, .gc-composer-input { font-size: 16px; }
+      }
+      @media (max-width: 860px) {
+        .gc-side { width: 212px; }
+        .gc-brand-sub { display: none; }
+        .gc-member-row { grid-template-columns: 56px 1fr; }
+        .gc-field-model { grid-column: 1 / -1; }
+        .gc-member-actions { grid-column: 1 / -1; justify-content: flex-end; }
+        .gc-mode-grid { grid-template-columns: 1fr; }
+        .gc-msg-main { max-width: 88%; }
+      }
+    `
+
+    return {
+      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.session', 'workspaces'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'group-chat: dictionaries')
+        const t = ctx.locale.bind(NS)
+        // A best-effort readiness mark: the Host exposes the timestamp, so an
+        // installation can prove the browser half actually activated.
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.5.1' }).catch(() => {})
+        /** Create and bind a real DSH session for one Agent member. */
+        async function ensureAgentSession(group, member) {
+          if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
+          let workspaceId
+          if (group.workspace) {
+            const workspace = ctx.workspaces.list.getSnapshot().items.find(candidate => candidate.path === group.workspace)
+            workspaceId = workspace?.workspaceId
+            if (workspaceId === undefined) {
+              const created = await ctx.workspaces.create({ path: group.workspace })
+              workspaceId = created.workspaceId
+            }
+          }
+          const sessionId = await ctx.sessions.create(workspaceId !== undefined
+            ? { workspaceId }
+            : group.workspace ? { cwd: group.workspace } : {})
+          if (member.provider && member.model) {
+            try {
+              await ctx.remote.session.selectModel({
+                sessionId,
+                provider: member.provider,
+                model: member.model,
+              })
+            } catch {
+              // The session still runs with the profile default model.
+            }
+          }
+          const payload = await api({ action: 'bind-agent-session', groupId: group.id, memberId: member.id, sessionId })
+          return { sessionId, payload }
+        }
+        /** Ask one bound Agent session to run a group turn. */
+        async function runAgentTurn(group, member, sessionId, prompt) {
+          try {
+            await ctx.workspaces.unarchiveSession(sessionId)
+          } catch {
+            // A session that is not archived rejects this harmless call.
+          }
+          await api({ action: 'agent-start', groupId: group.id, memberId: member.id, sessionId })
+          try {
+            await ctx.sessions.using(sessionId, { source: 'controllerOperation' }, async (reference) => {
+              const result = await reference.binding.session.prompt([{ type: 'text', text: prompt }], 'queue')
+              if (!result.ok) throw new Error(result.error?.message ?? 'Agent 会话没有接受任务。')
+            })
+          } catch (error) {
+            await api({ action: 'agent-end', groupId: group.id, memberId: member.id, sessionId }).catch(() => {})
+            throw error
+          }
+        }
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: PANEL_ID,
+          locale: NS,
+          inject: () => ({ t, ensureAgentSession, runAgentTurn }),
+        }, GroupChatPanel))
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: PANEL_ID,
+          order: 20,
+          locale: NS,
+          label: () => t('panel'),
+        }, GroupChatIcon))
+      },
+    }
+  },
+})

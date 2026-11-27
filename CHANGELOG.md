@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+## v0.5.1
+
+- Render Agent execution logs in a dedicated **Agent execution log** section below the room messages, independent of the normal message renderer.
+- Keep tool calls and results together in one card per Agent turn.
+- Add **Ask the room to review** to prefill a review request for the normal bots.
+- Migrate historical execution logs so they remain visible after upgrades.
+
+## v0.5.0
+
+- Add in-room Agent execution logs: tool calls and results stream into the room.
+- Normal bots receive the execution log in their room context.
+- Auto-unarchive Agent sessions before a turn; mark blocked or failed turns as errors.
+- Add a review action on execution cards.
+
+## v0.4.0
+
+- Add hybrid Agent members: mark a member as **Run as Agent** to bind a real DSH session.
+- Agent members use the profile's tools, MCP servers, subagents, and command execution.
+- Agent sessions appear in the workspace sidebar and are reused across turns.
+- Auto-approval uses the profile's default permission preset; use only in trusted workspaces.
+
+## v0.3.0
+
+- Add a one-shot **Run plan** handoff to a real DSH Agent session.
+- Add execution-plan prompting and Agent session creation.
+
+## v0.2.0
+
+- Add workspace file tools: list, read, write, search.
+- Add optional command execution with a per-room switch.
+- Add SSE token streaming.
+- Add bot-to-bot `@` follow-up discussions with a reply cap.
+
+## v0.1.0
+
+- Initial multi-model group chat plugin.
+- Rooms, members, personas, per-member models, lead/everyone/mention reply modes.
+- Local persistence, settings, clear, delete, and stop.

@@ -1,0 +1,285 @@
+# DSH Group Chat / 多模型群聊
+
+[中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
+
+> **v0.5.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+>
+> 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
+>
+> Several model-backed bots share one room: streaming replies, workspace file tools, `@` mentions, and bot-to-bot discussions. Mark a member as an **Agent** to run it in a real DSH session with full tools, MCP, subagents, and commands. Its execution log appears in the room so normal bots can review it.
+
+---
+
+## 中文
+
+### 功能
+
+- **成员即模型**：1–6 位机器人，各有名字、emoji 头像、人设和 provider/model，可以混用不同厂商的模型。
+- **流式回复**：模型 token 通过 SSE 实时推到气泡里，不用等整段生成完。
+- **工作区文件工具**：Bot 可以列目录、读文件、写文件、按文本搜索；全部限制在群聊设置的「工作目录」内。
+- **可选命令执行**：打开后 Bot 可以在工作目录运行 PowerShell；默认关闭。
+- **三种回复方式**：主管回复、全员回复、仅 `@` 回复；消息里 `@` 到的成员优先接话。
+- **机器人互相 @**：机器人回复里 `@` 另一位成员时，对方会自动接话；可设置连续回复上限（1–8，默认 3）。
+- **Agent 成员**：把某位成员勾选为「作为 Agent 运行」，它会绑定一个真实 DSH 会话，拥有当前 profile 的工具、MCP、子代理和命令能力；会话会出现在侧边栏。
+- **群内执行过程**：Agent 的工具调用和结果会实时写入群聊里的「执行过程」卡片；普通 Bot 的上下文包含这段日志，可以立即审查。
+- **停止生成**：随时中断当前这一轮讨论。
+- **本地持久化**：群聊、成员、消息和工具调用记录保存在本机。
+- **设置面板**：改群名、模式、成员、模型、人设、工作目录、工具开关和讨论上限。
+
+### 安装
+
+**从 GitHub（推荐）**
+
+1. 克隆仓库：
+   ```powershell
+   git clone https://github.com/polchan/dsh-group-chat.git
+   ```
+2. 打开 DSH Web GUI → 左侧 **Plugins** → **Add plugin**，选择克隆下来的 `dsh-group-chat/` 目录，或直接粘贴仓库 URL。
+3. 确认 `Group chat` / `多模型群聊` bundle 已启用。
+4. 刷新页面，左侧出现「群聊」入口。
+
+也可以从 [Releases](https://github.com/polchan/dsh-group-chat/releases) 下载 zip，解压后按上面第 2 步安装。
+
+> DSH 以链接方式安装本地目录，**不要移动或删除克隆/解压后的目录**，否则插件会失效。包名 `@local/dsh-group-chat` 是本地 bundle 名，不是 npm 发布名。
+
+### 使用
+
+1. 点「群聊」→「新建群聊」。
+2. 给群起名字，编辑默认成员（名字、头像、模型、人设），可继续添加成员。
+3. 选回复方式；需要文件/命令能力时打开「工具与讨论」里的开关，并确认工作目录。
+4. 创建后在输入框说话；输入 `@` 可点名，Enter 发送，Shift+Enter 换行。
+5. 右上角齿轮打开设置；生成中可点「停止」。
+
+### 回复方式
+
+| 模式 | 行为 |
+|---|---|
+| 主管回复 | 只由标为「主管」的机器人回答 |
+| 全员回复 | 每位机器人各回答一条 |
+| 仅 @ 回复 | 只有被 `@名字` 点到的机器人回答 |
+
+无论当前模式，消息里 `@` 到的成员都会优先收到这条消息。机器人回复里 `@` 其他成员会触发后续发言，受「连续回复上限」约束。
+
+### 工具与权限
+
+- **文件工具**：`list_files`、`read_file`、`write_file`、`search_files`。
+- **命令工具**：`run_command`，仅当该群开启「允许执行命令」时提供。
+- **工作目录**：每个群单独设置；留空时使用当前工作区（DSH 最近使用的 workspace）。
+- **边界**：文件工具拒绝绝对路径逃逸和 `..` 逃逸；但命令执行本身不受工作目录限制，打开前请确认这是你信任的工作区。
+- **审批**：插件不会为每次文件写入/命令单独弹审批；请只在你愿意让 Bot 改动的目录里开启写文件和命令能力。
+
+### 流式与机器人讨论
+
+- 浏览器通过 `/group-chat/events`（SSE）接收 `turn-start`、`delta`、`tool`、`turn-end` 事件。
+- 一轮用户消息会按队列依次执行首轮回复和机器人 `@` 触发的后续回复。
+- 「连续回复上限」包含首轮；首轮全员回复不会被截断，额外讨论受上限约束。
+- 达到上限后，后续 `@` 不再自动接话，界面会显示一条提示。
+
+### Agent 成员（混合架构）
+
+普通成员走插件内的轻量模型；勾选「作为 Agent 运行」的成员走真实 DSH 会话。
+
+1. 在成员编辑里勾选 Agent 并保存（只记录标记，不立即建会话）。
+2. 该成员第一次发言时，插件在群聊工作区创建一个真实 DSH 会话，按成员模型选择模型，并把它绑定到成员。
+3. 会话出现在工作区侧边栏；群聊把当前上下文和任务作为 prompt 送进去。
+4. Agent 使用当前 profile 的真实工具、MCP、子代理和命令执行任务。
+5. 回复与工具标签回传到群聊；同一个会话持续复用，后续消息继续进入这个会话。
+6. 每轮执行会生成一张「执行过程」卡片，包含工具调用/结果；这些卡片集中在消息列表下方的「AGENT 执行记录」区域，避免和普通消息混淆。点卡片上的「请群友检查」会把审查请求填入输入框，发给普通 Bot。
+
+**权限**：当前 profile 的会话默认是 `danger-full-access` / 自动批准，Agent 成员会直接写文件、执行命令，不再逐次询问。请只在你信任的工作区启用 Agent 成员。
+
+**限制**：
+
+- Agent 成员的回复是**最终消息非流式**回传，工具标签是回合内工具名汇总；逐字流式只适用于普通成员。
+- Agent 成员与普通成员之间的互相 `@` 连锁暂时不会自动路由。
+- 删除成员或群聊不会删除已创建的 DSH 会话，需要你在侧边栏手动清理。
+- 选择成员模型会同时更新 DSH 的默认模型设置（DSH 的 `selectModel` 行为）。
+
+### 数据与接口
+
+- 状态文件：`$DSH_HOME/group-chat/state.json`（默认 `~/.dsh/group-chat/state.json`）。
+- 不保存 API Key；使用 DSH「设置 → 模型」里已配置的模型和凭据。
+- 接口：`POST /group-chat/api`（操作）、`GET /group-chat/events`（SSE）。
+- 浏览器请求要求同源并通过 DSH 连接认证；跨站请求会被拒绝，`text/plain` 简单请求也会被拒绝。没有浏览器标记的本地进程请求不做同源检查。
+
+### 边界
+
+- 普通群聊 Bot 是「带本插件工具的模型调用」，不是完整 DSH Agent；勾选「作为 Agent 运行」的成员才是真实 DSH 会话，拥有当前 profile 的完整工具、MCP、子代理和命令能力，但回复非流式、会话需手动清理。
+- 目前面向 Web GUI；Electron 以 `file://` 加载时不应直接使用这些相对路径接口。
+- 一条用户消息最多保留 400 条消息；每次回复最多携带最近约 80 条 / 18,000 字上下文。
+- 回复非逐字持久化：流式内容在浏览器里实时显示，最终以完整消息落盘。
+- 不跨设备同步；多实例共享同一个 `~/.dsh` 会互相覆盖状态文件，不建议。
+- 每条回复都会消耗模型 token；「全员回复」会并发/连续调用所有相关成员。
+
+### 常见问题
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| 没有「群聊」入口 | 刷新页面；确认 Plugins 里 bundle 已启用；确认本地目录还在 |
+| 流式不出现 | 只用最终消息也可用；检查是否通过 DSH Web URL 打开（而非 file://），以及浏览器是否拦截 SSE |
+| 工具调用全失败 | 检查群设置里的工作目录是否为存在的绝对路径；读文件是否超过 1 MB；写文件是否超过 400 KB |
+| 命令工具不可用 | 该群未开启「允许执行命令」，或未开启文件工具 |
+| 回复是错误气泡 | 检查「设置 → 模型」的模型/凭据；错误信息会显示在气泡里 |
+| 请求 401/403 | 请从 DSH 打印的已认证 Web URL 打开页面；不要用脚本直接打接口 |
+
+### 文件结构
+
+| 文件 | 作用 |
+|---|---|
+| `index.js` | Host 半：状态、模型调用、工具循环、SSE、讨论队列 |
+| `client.js` | 浏览器半：侧边栏入口、群聊面板、设置、流式渲染 |
+| `cordis.patch.yml` | 安装到 profile 的 Loader 补丁 |
+| `locale/zh.json`、`locale/en.json` | 插件管理页的标题/描述 |
+| `docs/DETAIL.md` | 更详细的中文说明 |
+| `icon.svg` | 插件图标 |
+| `CHANGELOG.md` | 版本变更记录 |
+| `LICENSE` | MIT 许可证 |
+
+### 开发
+
+```powershell
+node --check index.js
+node --check client.js
+```
+
+无构建步骤：Host 是普通 ESM，Client 是 `window.__ModuleLoader__.load` 浏览器模块；React 由宿主提供。
+
+---
+
+## English
+
+### Features
+
+- **Members are models**: 1–6 bots, each with a name, emoji avatar, persona, and provider/model. Mix vendors freely.
+- **Streaming replies**: tokens arrive over SSE and render into the bubble while the model is still generating.
+- **Workspace file tools**: list, read, write, and search files, all scoped to the group's workspace root.
+- **Optional command execution**: bots may run PowerShell in the workspace when explicitly enabled; off by default.
+- **Three reply modes**: lead bot, everyone, or mentions only. A mentioned member always gets priority.
+- **Bot-to-bot @**: when a bot @mentions another member, that member continues the discussion, bounded by a reply cap (1–8, default 3).
+- **Agent members**: mark a member as **Run as Agent**; it binds a real DSH session with the profile's tools, MCP, subagents, and commands, and that session appears in the sidebar.
+- **In-room execution log**: the Agent's tool calls and results stream into an execution card in the room. Normal bots receive that log in their context and can review it immediately.
+- **Stop**: interrupt the current discussion at any time.
+- **Local persistence**: rooms, members, messages, and tool calls stay on this machine.
+- **Settings panel**: edit name, mode, members, models, personas, workspace, tool switches, and the reply cap.
+
+### Install
+
+**From GitHub (recommended)**
+
+1. Clone the repository:
+   ```powershell
+   git clone https://github.com/polchan/dsh-group-chat.git
+   ```
+2. Open the DSH Web GUI → **Plugins** → **Add plugin**, choose the cloned `dsh-group-chat/` directory, or paste the repository URL.
+3. Confirm the `Group chat` bundle is enabled.
+4. Refresh the page; a **Group chats** entry appears in the sidebar.
+
+You can also download the zip from [Releases](https://github.com/polchan/dsh-group-chat/releases) and install the extracted directory.
+
+> DSH links a local directory instead of copying it. Do not move or delete the cloned/extracted directory after installation. The package name `@local/dsh-group-chat` is a local bundle name, not an npm publication name.
+
+### Usage
+
+1. Open **Group chats** → **New group**.
+2. Name the room, edit the default members (name, avatar, model, persona), and add up to six members.
+3. Choose a reply mode. To use files or commands, expand **Tools & discussion**, enable the switches, and confirm the workspace path.
+4. Chat in the composer. Type `@` to mention a member; Enter sends, Shift+Enter inserts a newline.
+5. Open the gear for settings; use **Stop** while generating.
+
+### Reply modes
+
+| Mode | Behavior |
+|---|---|
+| Lead bot | Only the bot marked as lead replies |
+| Everyone | Every bot answers once |
+| Mentions only | Only bots explicitly @mentioned reply |
+
+A mentioned member always takes the message regardless of mode. A bot that @mentions another member triggers a follow-up turn, bounded by the reply cap.
+
+### Tools and permissions
+
+- **File tools**: `list_files`, `read_file`, `write_file`, `search_files`.
+- **Command tool**: `run_command`, offered only when **Allow command execution** is on.
+- **Workspace**: per room; empty uses the harness's most recent workspace.
+- **Scope**: file tools reject absolute-path and `..` escapes. Command execution itself is not restricted to the workspace, so only enable it in a directory you trust.
+- **Approvals**: the plugin does not prompt per file write or command. Only enable write and shell in a workspace where you are comfortable letting bots change files.
+
+### Streaming and bot discussion
+
+- The browser receives `turn-start`, `delta`, `tool`, and `turn-end` events over `/group-chat/events` (SSE).
+- One user message runs a queue: the initial replies, then any follow-up turns triggered by bot @mentions.
+- The reply cap includes the initial replies; an "everyone" first round is never truncated, while extra discussion is capped.
+- Once the cap is reached, later @mentions no longer auto-continue, and the UI shows a notice.
+
+### Agent members (hybrid)
+
+Normal members use the plugin's lightweight model calls; a member marked **Run as Agent** uses a real DSH session.
+
+1. Toggle **Run as Agent** in the member editor and save (the flag alone creates no session yet).
+2. On that member's first turn, the plugin creates a real DSH session in the room workspace, selects the member's model, and binds it to the member.
+3. The session appears in the workspace sidebar. The room sends the current context and task as its prompt.
+4. The Agent uses the profile's real tools, MCP servers, subagents, and command execution.
+5. Replies and tool tags flow back into the room. The same session is reused for later messages.
+6. Each run creates an execution-log card with tool calls/results. Cards are grouped in an **Agent execution log** section below the message list. **Ask the room to review** fills the composer with a review request for the normal bots.
+
+**Permissions**: this profile's sessions default to `danger-full-access` / automatic approval, so Agent members can write files and run commands without per-action prompts. Only enable Agent members in a workspace you trust.
+
+**Limits**:
+
+- Agent replies are delivered as **final messages, not token streams**; tool tags are a per-turn summary of tool names. Only normal members stream token by token.
+- Bot-to-bot `@` routing between Agent and normal members is not automatic yet.
+- Deleting a member or room does not delete the created DSH sessions; remove them from the sidebar manually.
+- Selecting a member model also updates DSH's default model setting (DSH `selectModel` behavior).
+
+### Data and endpoints
+
+- State file: `$DSH_HOME/group-chat/state.json` (default `~/.dsh/group-chat/state.json`).
+- No API keys are stored; the plugin uses models and credentials already configured under **Settings → Models**.
+- Endpoints: `POST /group-chat/api` for actions, `GET /group-chat/events` for SSE.
+- Browser requests must be same-origin and pass the DSH connection authentication. Cross-site requests are rejected, as are `text/plain` simple requests. Local non-browser requests without browser markers are not subject to the origin check.
+
+### Limits
+
+- Normal room bots are **model calls with this plugin's tools**, not full DSH agents. A member marked **Run as Agent** *is* a real DSH session with the profile's tools, MCP, subagents, and commands, but its replies are non-streaming and its session needs manual cleanup.
+- The UI targets the Web GUI. A `file://` Electron load should not use these relative endpoints directly.
+- Up to 400 messages retained per room; each request carries roughly the latest 80 messages / 18,000 characters.
+- Streaming is browser-live; the durable message is written only when the turn finishes.
+- No cross-device sync. Two instances sharing one `~/.dsh` overwrite each other's state file.
+- Every reply consumes model tokens; "everyone" mode calls every relevant member.
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| No Group chats entry | Refresh; confirm the bundle is enabled in Plugins; confirm the linked directory still exists |
+| No streaming | Final messages still work; open the authenticated DSH Web URL (not `file://`) and check that the browser allows SSE |
+| All tool calls fail | Check that the room's workspace is an existing absolute path; files are limited to 1 MB read and 400 KB write |
+| Command tool unavailable | **Allow command execution** is off, or file tools are off |
+| Error bubble | Check the model route and credentials under **Settings → Models**; the reason is shown in the bubble |
+| 401/403 | Open the authenticated DSH Web URL; do not call the API directly from scripts |
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `index.js` | Host half: state, model calls, tool loop, SSE, discussion queue |
+| `client.js` | Browser half: sidebar entry, room panel, settings, streaming render |
+| `cordis.patch.yml` | Loader patch installed into the profile |
+| `locale/zh.json`, `locale/en.json` | Plugin-manager title/description |
+| `docs/DETAIL.md` | Longer Chinese notes |
+| `icon.svg` | Plugin icon |
+| `CHANGELOG.md` | Release history |
+| `LICENSE` | MIT license |
+
+### Development
+
+```powershell
+node --check index.js
+node --check client.js
+```
+
+No build step: the Host half is plain ESM; the Client half is a `window.__ModuleLoader__.load` browser module with React supplied by the host.
+
+## License
+
+MIT © 2026 polchan. See [LICENSE](LICENSE).

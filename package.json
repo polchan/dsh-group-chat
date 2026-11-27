@@ -1,0 +1,55 @@
+{
+  "name": "@local/dsh-group-chat",
+  "version": "0.5.1",
+  "private": true,
+  "type": "module",
+  "description": "Multi-model bot group chats for DeepSeek Harness, with streaming, file tools, bot discussions, real DSH Agent members, and in-room execution logs",
+  "author": "polchan",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polchan/dsh-group-chat.git"
+  },
+  "homepage": "https://github.com/polchan/dsh-group-chat#readme",
+  "bugs": {
+    "url": "https://github.com/polchan/dsh-group-chat/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "group-chat",
+    "multi-agent",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}
