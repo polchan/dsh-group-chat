@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.7
+
+- Preserve the real failure reason when a bot produced partial text before failing; the model-error dialog now shows that reason instead of only the partial reply.
+- Keep `errorDetail` across persistence and SSE turn-end updates.
+
+## v0.6.6
+
+- Add a 180-second timeout to each normal-bot model round so a stuck provider cannot block the whole room forever.
+- Stop now clears the local send queue and Agent pending state, and marks pending Agent logs as interrupted.
+- Stop also resets the composer state so a follow-up message can be sent immediately.
+
 ## v0.6.5
 
 - Add Copy and Fork controls under every room message (including system messages and Agent execution logs).

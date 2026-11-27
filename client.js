@@ -455,6 +455,7 @@ window.__ModuleLoader__.load({
             streaming: false,
             tools: Array.isArray(event.tools) ? event.tools : target.tools,
             ...event.error === true ? { error: true } : {},
+            ...typeof event.errorDetail === 'string' && event.errorDetail.length > 0 ? { errorDetail: event.errorDetail } : {},
           }
           return { ...group, messages: messages.map((message, at) => at === index ? next : message) }
         }
@@ -1035,7 +1036,7 @@ window.__ModuleLoader__.load({
               onClick: () => onError({
                 kind: 'model',
                 name: message.name ?? 'Bot',
-                detail: (message.text ?? '').slice(0, 200),
+                detail: message.errorDetail ?? (message.text ?? '').slice(0, 200),
                 text: message.text ?? '',
                 at: message.at,
               }),
@@ -1286,9 +1287,16 @@ window.__ModuleLoader__.load({
       const stop = async () => {
         if (group === undefined) return
         try {
-          await api({ action: 'stop', groupId: group.id })
+          const payload = await api({ action: 'stop', groupId: group.id })
+          if (payload?.state !== undefined) setData(payload)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setSending(false)
+          setSendingGroupId(undefined)
+          setTypingNames([])
+          setAgentPending([])
+          setQueued([])
         }
       }
 
@@ -1879,7 +1887,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.5' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.7' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

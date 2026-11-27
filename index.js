@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.5).
+ * Host half of the Group chat bundle (v0.6.7).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -44,6 +44,7 @@ const CATALOG_TTL = 60_000
 
 /** Tool loop budget per bot turn. */
 const MAX_TOOL_ROUNDS = 32
+const MODEL_TIMEOUT_MS = 180_000
 
 /** Largest file read by the file tools, in bytes. */
 const MAX_FILE_BYTES = 1_000_000
@@ -261,6 +262,7 @@ function normalizeMessage(raw, memberById) {
     ...agentLog ? { agentLog: true } : {},
     ...raw.status === 'running' || raw.status === 'done' || raw.status === 'error' ? { status: raw.status } : {},
     ...raw.error === true ? { error: true } : {},
+    ...typeof raw.errorDetail === 'string' && raw.errorDetail.length > 0 ? { errorDetail: text(raw.errorDetail, 1000) } : {},
   }
 }
 
@@ -717,9 +719,18 @@ async function streamModel(ctx, group, bot, messages, signal, emitDelta, fallbac
   let reply = ''
   let failure = ''
   let finishKind = 'stop'
+  let timedOut = false
   const closed = new Map()
   const partial = new Map()
   const tools = toolSchemas(group)
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  const timeout = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, MODEL_TIMEOUT_MS)
+  if (signal.aborted) abort()
+  else signal.addEventListener('abort', abort, { once: true })
   try {
     const chunks = ctx.llm.stream({
       provider: bot.provider,
@@ -728,7 +739,7 @@ async function streamModel(ctx, group, bot, messages, signal, emitDelta, fallbac
       messages,
       ...tools.length === 0 ? {} : { tools },
       maxTokens: 1800,
-      signal,
+      signal: controller.signal,
     })
     for await (const chunk of chunks) {
       if (chunk.type === 'text-delta') {
@@ -752,7 +763,11 @@ async function streamModel(ctx, group, bot, messages, signal, emitDelta, fallbac
     }
   } catch (error) {
     failure = error instanceof Error ? error.message : String(error)
+  } finally {
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', abort)
   }
+  if (timedOut) failure = '模型请求超时（180 秒）'
   const calls = [...closed.entries()]
     .sort((left, right) => left[0] - right[0])
     .map(([, block]) => block)
@@ -857,7 +872,7 @@ function appendReply(group, bot, result, messageId) {
     text: result.text.length > 0 ? result.text : failureText,
     at: new Date().toISOString(),
     ...tools.length === 0 ? {} : { tools },
-    ...result.error === undefined ? {} : { error: true },
+    ...result.error === undefined ? {} : { error: true, errorDetail: result.error },
   }
   group.messages.push(message)
   if (group.messages.length > MAX_MESSAGES) group.messages.splice(0, group.messages.length - MAX_MESSAGES)
@@ -1132,6 +1147,7 @@ export function apply(ctx) {
           messageId,
           text: stored.text,
           error: stored.error === true,
+          errorDetail: stored.errorDetail ?? '',
           tools: stored.tools ?? [],
         })
         botTurns += 1
@@ -1174,7 +1190,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.5',
+        version: '0.6.7',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1267,6 +1283,9 @@ export function apply(ctx) {
     if (action === 'stop') {
       const group = requireGroup(text(payload.groupId, 80))
       running.get(group.id)?.abort()
+      for (const [sessionId, pending] of [...agentPending]) {
+        if (pending.groupId === group.id) finishAgentTurn(sessionId, 'error')
+      }
       return { ok: true, state: publicState(state), models: knownCatalog() }
     }
     if (action === 'bind-agent-session') {
