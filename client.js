@@ -973,7 +973,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking }) {
+    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking, agentLog, agentLogCopied, agentLogForking }) {
       if (message.agentLog === true || message.role === 'log') {
         return h(LogCard, { t, message, onReview, onCopy, onFork, copied, forking })
       }
@@ -1042,6 +1042,17 @@ window.__ModuleLoader__.load({
               }),
             }, `⚠ ${t('modelError')}`)
             : undefined,
+          agentLog === undefined ? undefined : h('div', { className: 'gc-msg-log' },
+            h(LogCard, {
+              t,
+              message: agentLog,
+              onReview,
+              onCopy,
+              onFork,
+              copied: agentLogCopied === true,
+              forking: agentLogForking === true,
+            }),
+          ),
           h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
         ),
       )
@@ -1069,13 +1080,32 @@ window.__ModuleLoader__.load({
       const [errorDetail, setErrorDetail] = useState(undefined)
       const scrollRef = useRef(null)
       const inputRef = useRef(null)
+      const stopRequested = useRef(false)
+      const agentWaiters = useRef(new Map())
 
       const models = data?.models ?? []
       const groups = data?.state?.groups ?? []
       const group = groups.find(candidate => candidate.id === selectedId)
+      const logForMessage = new Map()
+      const pairedLogIds = new Set()
+      if (group !== undefined) {
+        const pendingByMember = new Map()
+        for (const message of group.messages) {
+          if (message.agentLog === true || message.role === 'log') {
+            if (message.memberId !== undefined) pendingByMember.set(message.memberId, message)
+            continue
+          }
+          if (message.role === 'bot' && message.memberId !== undefined && pendingByMember.has(message.memberId)) {
+            const log = pendingByMember.get(message.memberId)
+            pendingByMember.delete(message.memberId)
+            logForMessage.set(message.id, log)
+            pairedLogIds.add(log.id)
+          }
+        }
+      }
       const agentLogs = group === undefined
         ? []
-        : group.messages.filter(message => message.agentLog === true || message.role === 'log')
+        : group.messages.filter(message => (message.agentLog === true || message.role === 'log') && !pairedLogIds.has(message.id))
       const visibleMessages = group === undefined
         ? []
         : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
@@ -1112,6 +1142,12 @@ window.__ModuleLoader__.load({
           try {
             const payload = JSON.parse(event.data)
             if (payload.type === 'agent-end' && payload.memberId !== undefined) {
+              const waiter = agentWaiters.current.get(payload.memberId)
+              if (waiter !== undefined) {
+                clearTimeout(waiter.timeout)
+                agentWaiters.current.delete(payload.memberId)
+                waiter.resolve()
+              }
               setAgentPending(current => current.filter(id => id !== payload.memberId))
               void refresh()
             }
@@ -1169,6 +1205,15 @@ window.__ModuleLoader__.load({
         })
       }
 
+      /** Resolve when the Host reports the Agent's turn ended. */
+      const waitForAgentEnd = memberId => new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          agentWaiters.current.delete(memberId)
+          reject(new Error('Agent 执行超时（10 分钟）'))
+        }, 10 * 60 * 1000)
+        agentWaiters.current.set(memberId, { resolve, reject, timeout })
+      })
+
       const deliver = async (target, text, mentions, restoreDraft) => {
         const responders = mentions.length > 0
           ? target.members.filter(member => mentions.includes(member.id))
@@ -1178,6 +1223,7 @@ window.__ModuleLoader__.load({
               ? []
               : [target.members.find(member => member.isLead) ?? target.members[0]]
         const agentMembers = responders.filter(member => member !== undefined && member.isAgent === true)
+        stopRequested.current = false
         setError('')
         setSending(true)
         setSendingGroupId(target.id)
@@ -1188,25 +1234,39 @@ window.__ModuleLoader__.load({
           setData(payload)
           const room = payload.state.groups.find(candidate => candidate.id === target.id)
           if (room !== undefined) {
+            let currentRoom = room
             for (const member of agentMembers) {
+              if (stopRequested.current) break
               setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
-              const prompt = buildAgentPrompt(room, member)
-              void (async () => {
-                try {
-                  const bound = await props.ensureAgentSession(room, member)
-                  if (bound.payload !== undefined) {
-                    setData(current => current === undefined ? current : {
-                      ...current,
-                      state: bound.payload.state,
-                      models: bound.payload.models ?? current.models,
-                    })
-                  }
-                  await props.runAgentTurn(room, member, bound.sessionId, prompt)
-                } catch (failure) {
-                  setError(failure instanceof Error ? failure.message : String(failure))
-                  setAgentPending(current => current.filter(id => id !== member.id))
+              const done = waitForAgentEnd(member.id)
+              try {
+                const latest = await refresh()
+                currentRoom = latest?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
+                const liveMember = currentRoom.members.find(candidate => candidate.id === member.id) ?? member
+                const bound = await props.ensureAgentSession(currentRoom, liveMember)
+                if (bound.payload !== undefined) {
+                  setData(current => current === undefined ? current : {
+                    ...current,
+                    state: bound.payload.state,
+                    models: bound.payload.models ?? current.models,
+                  })
+                  currentRoom = bound.payload.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
                 }
-              })()
+                const prompt = buildAgentPrompt(currentRoom, liveMember)
+                await props.runAgentTurn(currentRoom, liveMember, bound.sessionId, prompt)
+                await done
+                const after = await refresh()
+                currentRoom = after?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
+              } catch (failure) {
+                setError(failure instanceof Error ? failure.message : String(failure))
+              } finally {
+                const waiter = agentWaiters.current.get(member.id)
+                if (waiter !== undefined) {
+                  clearTimeout(waiter.timeout)
+                  agentWaiters.current.delete(member.id)
+                }
+                setAgentPending(current => current.filter(id => id !== member.id))
+              }
             }
           }
         } catch (failure) {
@@ -1286,6 +1346,7 @@ window.__ModuleLoader__.load({
 
       const stop = async () => {
         if (group === undefined) return
+        stopRequested.current = true
         try {
           const payload = await api({ action: 'stop', groupId: group.id })
           if (payload?.state !== undefined) setData(payload)
@@ -1568,6 +1629,9 @@ window.__ModuleLoader__.load({
                   : visibleMessages.map(message => h(MessageRow, {
                     key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
                     onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
+                    agentLog: logForMessage.get(message.id),
+                    agentLogCopied: logForMessage.get(message.id) !== undefined && copiedId === logForMessage.get(message.id).id,
+                    agentLogForking: logForMessage.get(message.id) !== undefined && forkingId === logForMessage.get(message.id).id,
                   })),
                 agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
                   h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
@@ -1713,6 +1777,7 @@ window.__ModuleLoader__.load({
       .gc-bubble-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 10%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 30%, transparent); }
       .gc-system { align-self: center; max-width: 80%; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; text-align: center; }
       .gc-system-wrap { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+      .gc-msg-log { display: flex; flex-direction: column; margin-top: 6px; width: 100%; }
       .gc-msg-actions { display: flex; align-items: center; gap: 2px; margin-top: 2px; opacity: 0; transition: opacity .12s ease; }
       .gc-msg:hover .gc-msg-actions, .gc-msg:focus-within .gc-msg-actions, .gc-system-wrap:hover .gc-msg-actions, .gc-log:hover .gc-msg-actions { opacity: 1; }
       .gc-msg-mine .gc-msg-actions { justify-content: flex-end; }
@@ -1887,7 +1952,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.7' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.9' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

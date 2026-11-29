@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v0.6.9
+
+- Wait for each Agent's `agent-end` (`turn/end`) before starting the next Agent, so Agent runs are truly sequential instead of merely queueing prompts together.
+- Render each Agent execution log under the corresponding final message card; only unpaired running/interrupted logs remain in the fallback log area.
+- Deduplicate corrupted room members with repeated ids/names on load.
+
+## v0.6.8
+
+- Run Agent members sequentially in all-member mode instead of starting every Agent at once.
+- Refresh the room after each Agent reply before building the next Agent's prompt, so later Agents can read earlier replies.
+
 ## v0.6.7
 
 - Preserve the real failure reason when a bot produced partial text before failing; the model-error dialog now shows that reason instead of only the partial reply.

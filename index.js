@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.7).
+ * Host half of the Group chat bundle (v0.6.9).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -271,8 +271,16 @@ function normalizeGroup(raw) {
   if (raw === null || typeof raw !== 'object') return undefined
   const name = text(raw.name, 60)
   if (name.length === 0) return undefined
+  const seenMemberIds = new Set()
+  const seenMemberNames = new Set()
   const members = Array.isArray(raw.members)
-    ? raw.members.map(normalizeMember).filter(member => member !== undefined).slice(0, MAX_MEMBERS)
+    ? raw.members.map(normalizeMember).filter(member => {
+      if (member === undefined) return false
+      if (seenMemberIds.has(member.id) || seenMemberNames.has(member.name)) return false
+      seenMemberIds.add(member.id)
+      seenMemberNames.add(member.name)
+      return true
+    }).slice(0, MAX_MEMBERS)
     : []
   if (members.length === 0) return undefined
   if (!members.some(member => member.isLead)) members[0].isLead = true
@@ -1190,7 +1198,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.7',
+        version: '0.6.9',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
