@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
       close: '关闭',
       errorLegacy: '这条旧记录只保存了退出码，没有命令和输出；新执行的错误会保留完整原因。',
       notifyDone: '已发言完毕',
+      unread: '有新消息',
       queued: '{n} 条消息已排队，当前执行结束后自动发送',
       sending: '正在输入',
       stop: '停止',
@@ -167,6 +168,7 @@ window.__ModuleLoader__.load({
       close: 'Close',
       errorLegacy: 'This old record only kept the exit code. New failures keep the command and output.',
       notifyDone: 'finished speaking',
+      unread: 'New messages',
       queued: '{n} message(s) queued; they will be sent after the current run finishes',
       sending: 'typing',
       stop: 'Stop',
@@ -236,6 +238,59 @@ window.__ModuleLoader__.load({
         throw new Error(payload?.error || `请求失败（HTTP ${response.status}）`)
       }
       return payload
+    }
+
+    /** Paint a dot directly on the sidebar entry; the slot may be memoized by the host. */
+    const SIDEBAR_DOT_CLASS = 'gc-sidebar-dom-unread'
+    const SIDEBAR_UNREAD_CLASS = 'gc-sidebar-has-unread'
+    let sidebarDotEpoch = 0
+    function clearSidebarDot() {
+      sidebarDotEpoch += 1
+      document.querySelectorAll(`.${SIDEBAR_DOT_CLASS}`).forEach(node => node.remove())
+      document.querySelectorAll('.gc-sidebar-label-dot').forEach(node => node.remove())
+      document.querySelectorAll(`.${SIDEBAR_UNREAD_CLASS}`).forEach(node => node.classList.remove(SIDEBAR_UNREAD_CLASS))
+      document.querySelectorAll('.gc-sidebar-has-label').forEach(node => node.classList.remove('gc-sidebar-has-label'))
+    }
+    function paintSidebarDot() {
+      const label = t('panel')
+      const paintLabel = button => {
+        const labelNode = [...button.querySelectorAll('span')].find(node =>
+          node.querySelector('svg') === null && node.textContent.trim() === label)
+        if (labelNode === undefined) return false
+        button.classList.add('gc-sidebar-has-label')
+        if (button.dataset.gcUnreadBound !== '1') {
+          button.dataset.gcUnreadBound = '1'
+          button.addEventListener('click', () => clearSidebarDot(), true)
+        }
+        if (button.querySelector('.gc-sidebar-label-dot') === null) {
+          const dot = document.createElement('span')
+          dot.className = 'gc-sidebar-label-dot'
+          dot.setAttribute('aria-label', t('unread'))
+          labelNode.insertAdjacentElement('afterend', dot)
+        }
+        return true
+      }
+      for (const button of document.querySelectorAll('button')) {
+        if (paintLabel(button) === true) return
+      }
+      const paintIcon = button => {
+        if (button === null || button === undefined) return false
+        button.classList.add(SIDEBAR_UNREAD_CLASS)
+        if (button.dataset.gcUnreadBound !== '1') {
+          button.dataset.gcUnreadBound = '1'
+          button.addEventListener('click', () => clearSidebarDot(), true)
+        }
+        return true
+      }
+      const iconPath = document.querySelector('svg path[d^="M21 11.5"]')
+      if (iconPath !== null) paintIcon(iconPath.closest('button'))
+    }
+    function paintSidebarDotSoon() {
+      const epoch = ++sidebarDotEpoch
+      paintSidebarDot()
+      setTimeout(() => { if (epoch === sidebarDotEpoch) paintSidebarDot() }, 400)
+      setTimeout(() => { if (epoch === sidebarDotEpoch) paintSidebarDot() }, 1200)
+      setTimeout(() => { if (epoch === sidebarDotEpoch) clearSidebarDot() }, 30_000)
     }
 
     /** Copy text with a fallback for hosts without the async clipboard API. */
@@ -366,6 +421,7 @@ window.__ModuleLoader__.load({
       let changed = false
       const groups = data.state.groups.map(group => {
         if (group.id !== event.groupId) return group
+        if (event.type === 'group-unread') return { ...group, unread: true }
         const messages = Array.isArray(group.messages) ? group.messages : []
         if (event.type === 'agent-stream' && event.messageId !== undefined) {
           const index = messages.findIndex(message => message.id === event.messageId)
@@ -1186,6 +1242,27 @@ window.__ModuleLoader__.load({
         setMentionIndex(0)
       }, [mentionQuery])
 
+      /** Clear one room's unread marker when the user opens it. */
+      const markRead = groupId => {
+        setData(current => current === undefined ? current : {
+          ...current,
+          state: {
+            ...current.state,
+            groups: current.state.groups.map(candidate => candidate.id === groupId
+              ? { ...candidate, unread: false }
+              : candidate),
+          },
+        })
+        void api({ action: 'read', groupId }).then(payload => setData(payload)).catch(() => {})
+      }
+
+      /** Select a room and mark it read. */
+      const selectRoom = roomId => {
+        setSelectedId(roomId)
+        const room = data?.state.groups.find(candidate => candidate.id === roomId)
+        if (room?.unread === true) markRead(roomId)
+      }
+
       /** Append the optimistic user bubble while the Host answers. */
       const optimistic = (room, text) => {
         const message = {
@@ -1215,6 +1292,27 @@ window.__ModuleLoader__.load({
         }, 10 * 60 * 1000)
         agentWaiters.current.set(memberId, { resolve, reject, timeout })
       })
+
+      /** Poll the authoritative room until this Agent's turn has visibly settled. */
+      const waitForAgentCompletion = async (groupId, memberId) => {
+        const deadline = Date.now() + 10 * 60 * 1000
+        while (Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 1000))
+          const payload = await refresh().catch(() => undefined)
+          const room = payload?.state.groups.find(candidate => candidate.id === groupId)
+          if (room === undefined) continue
+          const logs = room.messages.filter(message => message.agentLog === true && message.memberId === memberId)
+          const log = logs[logs.length - 1]
+          if (log === undefined) continue
+          const final = [...room.messages].reverse().find(message =>
+            message.role === 'bot'
+            && message.agentLog !== true
+            && message.memberId === memberId
+            && String(message.at) >= String(log.at))
+          if (log.status !== 'running' && (final !== undefined || log.status === 'error')) return room
+        }
+        throw new Error('Agent 执行超时（10 分钟）')
+      }
 
       /** Windows/Electron notification when every bot in this turn has settled. */
       const notifyTurnDone = async (room, responders) => {
@@ -1274,7 +1372,6 @@ window.__ModuleLoader__.load({
             for (const member of agentMembers) {
               if (stopRequested.current) break
               setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
-              const done = waitForAgentEnd(member.id)
               try {
                 const latest = await refresh()
                 currentRoom = latest?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
@@ -1290,23 +1387,17 @@ window.__ModuleLoader__.load({
                 }
                 const prompt = buildAgentPrompt(currentRoom, liveMember)
                 await props.runAgentTurn(currentRoom, liveMember, bound.sessionId, prompt)
-                await done
+                currentRoom = await waitForAgentCompletion(target.id, member.id)
                 const after = await refresh()
                 currentRoom = after?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
               } catch (failure) {
                 setError(failure instanceof Error ? failure.message : String(failure))
               } finally {
-                const waiter = agentWaiters.current.get(member.id)
-                if (waiter !== undefined) {
-                  clearTimeout(waiter.timeout)
-                  agentWaiters.current.delete(member.id)
-                }
                 setAgentPending(current => current.filter(id => id !== member.id))
               }
             }
             const settled = await refresh().catch(() => undefined)
             settledRoom = settled?.state.groups.find(candidate => candidate.id === target.id) ?? settledRoom
-            if (!stopRequested.current) void notifyTurnDone(settledRoom, responders)
           }
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
@@ -1597,14 +1688,19 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   'aria-current': room.id === selectedId ? 'page' : undefined,
                   className: room.id === selectedId ? 'gc-room gc-room-active' : 'gc-room',
-                  onClick: () => setSelectedId(room.id),
+                  onClick: () => selectRoom(room.id),
                 },
                   h('span', { className: 'gc-room-avatar' },
                     room.members.slice(0, 3).map(member => h(Avatar, {
                       key: member.id, emoji: member.emoji, color: member.color, size: 26,
                     }))),
                   h('span', { className: 'gc-room-text' },
-                    h('span', { className: 'gc-room-name' }, room.name),
+                    h('span', { className: 'gc-room-name' },
+                      room.name,
+                      room.unread === true
+                        ? h('span', { className: 'gc-room-unread', 'aria-label': t('unread') })
+                        : undefined,
+                    ),
                     h('span', { className: 'gc-room-last' }, last === undefined ? t('emptyChat') : `${last.name}：${last.text}`),
                   ),
                 )
@@ -1759,19 +1855,27 @@ window.__ModuleLoader__.load({
 
     /** Sidebar icon shown beside the panel entry. */
     function GroupChatIcon() {
-      return h('svg', {
-        viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none',
-        stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
-        'aria-hidden': true, style: { display: 'block' },
-      },
-        h('path', { d: 'M21 11.5a8 8 0 01-8 8H7l-4 2 1.2-4.2A8 8 0 018 4h5a8 8 0 018 7.5z' }),
-        h('path', { d: 'M8.5 10h7M8.5 13.5h4' }),
+      return h('span', { className: 'gc-sidebar-entry' },
+        h('svg', {
+          viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, style: { display: 'block' },
+        },
+          h('path', { d: 'M21 11.5a8 8 0 01-8 8H7l-4 2 1.2-4.2A8 8 0 018 4h5a8 8 0 018 7.5z' }),
+          h('path', { d: 'M8.5 10h7M8.5 13.5h4' }),
+        ),
       )
     }
 
     const CSS = `
       .gc-root { display: flex; height: 100%; width: 100%; min-height: 0; background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #1f2328); font-size: var(--dsh-content-font-size, 13px); }
       .gc-root * { box-sizing: border-box; }
+      .gc-sidebar-entry { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; }
+      .gc-sidebar-unread { position: absolute; top: 0; right: 0; z-index: 1; width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 1.5px var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base, #fff)); }
+      .gc-sidebar-unread-svg { display: none; }
+      .gc-sidebar-has-unread .gc-sidebar-unread-svg { display: inline; }
+      .gc-sidebar-label-dot { display: inline-block; flex: none; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: #22c55e; vertical-align: middle; }
+      .gc-sidebar-has-label .gc-sidebar-unread-svg { display: none; }
       .gc-root-center { flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
       .gc-side { width: 268px; flex: none; display: flex; flex-direction: column; min-height: 0; padding: 18px 12px 10px; border-right: 1px solid var(--dsw-alias-border-l1, #e5e7eb); background: var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base, #fafafa)); }
       .gc-side-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 0 6px 14px; }
@@ -1790,6 +1894,7 @@ window.__ModuleLoader__.load({
       .gc-room-avatar .gc-avatar:nth-child(3) { left: 18px; }
       .gc-room-text { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
       .gc-room-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gc-room-unread { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: #22c55e; vertical-align: middle; }
       .gc-room-last { font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 178px; }
       .gc-side-foot { margin: auto 6px 0; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
@@ -1991,7 +2096,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.2' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.4' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
@@ -2033,8 +2138,7 @@ window.__ModuleLoader__.load({
             throw error
           }
         }
-        ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main',
+        ctx.slots.inject('main', () => ctx.slots.register({          name: 'main',
           key: PANEL_ID,
           locale: NS,
           inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory }),

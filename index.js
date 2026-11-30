@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.7.2).
+ * Host half of the Group chat bundle (v0.7.4).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -403,6 +403,7 @@ function normalizeGroup(raw) {
     maxBotTurns: clamp(raw.maxBotTurns, 1, 8, DEFAULT_BOT_TURNS),
     members,
     messages: messages.slice(-MAX_MESSAGES),
+    unread: raw.unread === true,
     createdAt: text(raw.createdAt, 40) || now,
     updatedAt: text(raw.updatedAt, 40) || now,
   }
@@ -467,6 +468,7 @@ function cleanGroupInput(raw, previous) {
     maxBotTurns,
     members,
     messages: previous?.messages ?? [],
+    unread: previous?.unread === true,
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   }
@@ -528,6 +530,7 @@ function publicState(state) {
         maxBotTurns: group.maxBotTurns,
         members: group.members,
         messages: group.messages,
+        unread: group.unread === true,
         createdAt: group.createdAt,
         updatedAt: group.updatedAt,
       })),
@@ -1000,6 +1003,8 @@ export function apply(ctx) {
   const agentPending = new Map()
   const lastSessionText = new Map()
   const questionNotified = new Set()
+  const groupUnreadTimers = new Map()
+  const groupUnreadNotify = new Map()
   const subscribers = new Map()
   let catalogCache
   let clientReady
@@ -1080,6 +1085,47 @@ export function apply(ctx) {
     return undefined
   }
 
+  /** Broadcast the sidebar unread marker once a room is really idle. */
+  function scheduleGroupUnread(groupId, notify = true) {
+    const previous = groupUnreadTimers.get(groupId)
+    if (previous !== undefined) clearTimeout(previous)
+    groupUnreadNotify.set(groupId, notify)
+    const timer = setTimeout(() => {
+      groupUnreadTimers.delete(groupId)
+      const shouldNotify = groupUnreadNotify.get(groupId) !== false
+      groupUnreadNotify.delete(groupId)
+      const log = line => {
+        try {
+          appendFileSync(join(resolveHome(), 'group-chat', 'notify.log'), `${new Date().toISOString()} ${line}\n`, 'utf8')
+        } catch {
+          // Diagnostics only.
+        }
+      }
+      if (running.has(groupId)) { log(`unread-skip-running ${groupId}`); return }
+      for (const pending of agentPending.values()) {
+        if (pending.groupId === groupId) { log(`unread-skip-pending ${groupId}`); return }
+      }
+      const group = state.groups.find(candidate => candidate.id === groupId)
+      if (group === undefined) { log(`unread-skip-missing ${groupId}`); return }
+      if (group.unread !== true) {
+        group.unread = true
+        persist()
+      }
+      log(`unread-fire ${groupId}`)
+      broadcast({ type: 'group-unread', groupId })
+      if (shouldNotify) {
+        const last = [...group.messages].reverse().find(message =>
+          message.role === 'bot' && message.agentLog !== true && typeof message.text === 'string' && message.text.length > 0)
+        showWindowsNotification(
+          `群聊「${group.name}」`,
+          last === undefined ? '本轮已结束' : `${last.name}：${last.text.slice(0, 140)}`,
+          false,
+        )
+      }
+    }, 1200)
+    groupUnreadTimers.set(groupId, timer)
+  }
+
   /** Append one execution line to the room-visible Agent log. */
   function appendAgentLog(sessionId, line) {
     const pending = agentPending.get(sessionId)
@@ -1154,6 +1200,7 @@ export function apply(ctx) {
         broadcast({ type: 'agent-log', groupId: owner.group.id, message })
       }
       broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id })
+      scheduleGroupUnread(owner.group.id)
       const registry = ctx.get('workspaceRegistry')
       if (typeof registry?.archiveSession === 'function') {
         void registry.archiveSession(sessionId).catch(() => {})
@@ -1287,6 +1334,7 @@ export function apply(ctx) {
     } finally {
       signal.removeEventListener('abort', abort)
       running.delete(group.id)
+      scheduleGroupUnread(group.id, !controller.signal.aborted)
       persist()
     }
   }
@@ -1302,7 +1350,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.7.2',
+        version: '0.7.4',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1323,6 +1371,14 @@ export function apply(ctx) {
       const body = text(payload.body, 300) || '本轮已结束'
       showWindowsNotification(title, body, payload.onlyWhenUnfocused === true)
       return { ok: true }
+    }
+    if (action === 'read') {
+      const group = requireGroup(text(payload.groupId, 80))
+      if (group.unread === true) {
+        group.unread = false
+        persist()
+      }
+      return { ok: true, state: publicState(state), models: knownCatalog() }
     }
     if (action === 'create') {
       const group = cleanGroupInput(payload.group, undefined)

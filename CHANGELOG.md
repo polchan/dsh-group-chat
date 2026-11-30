@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v0.7.4
+
+- Add per-room unread dots in the group chat room list.
+- Persist the unread flag on the Host and clear it when a room is opened.
+- Revert the unreliable stateful sidebar-icon badge; the DSH sidebar icon slot cannot host hooks/state.
+
+## v0.7.3
+
+- Add a green unread dot to the Group chats sidebar icon after a room turn finishes.
+- Clear the dot when the panel opens or the icon is clicked.
+
 ## v0.7.2
 
 - Notify for any root DSH session turn end, not only group-chat turns.
