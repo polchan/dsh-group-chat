@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.6.9).
+ * Host half of the Group chat bundle (v0.7.1).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -41,6 +41,86 @@ const HISTORY_CHARS = 18_000
 
 /** Model-catalog cache lifetime in milliseconds. */
 const CATALOG_TTL = 60_000
+
+/**
+ * Show a Windows notification through a short-lived NotifyIcon balloon.
+ * Uses the host's interactive session, so it works even when the Web Notification
+ * permission is unavailable inside the DSH renderer.
+ * @param {string} title - notification title.
+ * @param {string} body - notification body.
+ */
+function showWindowsNotification(title, body) {
+  if (process.platform !== 'win32') return
+  const script = [
+    'Add-Type -AssemblyName System.Drawing',
+    '$title = [System.Security.SecurityElement]::Escape($env:DSH_NOTIFY_TITLE)',
+    '$body = [System.Security.SecurityElement]::Escape($env:DSH_NOTIFY_BODY)',
+    'try {',
+    '  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null',
+    '  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null',
+    '  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
+    "  $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>' + $title + '</text><text>' + $body + '</text></binding></visual></toast>')",
+    '  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)',
+    '  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("com.deepseek.dsh").Show($toast)',
+    '} catch { }',
+    'try {',
+    '  Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class DshTaskbarNotify {',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [ComImport, Guid("ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+    '  public interface ITaskbarList3 {',
+    '    void HrInit();',
+    '    void AddTab(IntPtr hwnd);',
+    '    void DeleteTab(IntPtr hwnd);',
+    '    void ActivateTab(IntPtr hwnd);',
+    '    void SetActiveAlt(IntPtr hwnd);',
+    '    void MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool fullscreen);',
+    '    void SetProgressValue(IntPtr hwnd, ulong completed, ulong total);',
+    '    void SetProgressState(IntPtr hwnd, int state);',
+    '    void RegisterTab(IntPtr tab, IntPtr mdi);',
+    '    void UnregisterTab(IntPtr tab);',
+    '    void SetTabOrder(IntPtr tab, IntPtr insertBefore);',
+    '    void SetTabActive(IntPtr tab, IntPtr mdi, uint reserved);',
+    '    void ThumbBarAddButtons(IntPtr hwnd, uint count, IntPtr buttons);',
+    '    void ThumbBarUpdateButtons(IntPtr hwnd, uint count, IntPtr buttons);',
+    '    void ThumbBarSetImageList(IntPtr hwnd, IntPtr imageList);',
+    '    void SetOverlayIcon(IntPtr hwnd, IntPtr icon, [MarshalAs(UnmanagedType.LPWStr)] string description);',
+    '  }',
+    '  [ComImport, Guid("56FDF344-FD6D-11d0-958A-006097C9A090")]',
+    '  public class TaskbarList { }',
+    '  public static void Set(IntPtr hwnd, IntPtr icon, string description) {',
+    '    var list = (ITaskbarList3)new TaskbarList();',
+    '    list.HrInit();',
+    '    list.SetOverlayIcon(hwnd, icon, description);',
+    '  }',
+    '}',
+    '"@',
+    '  $proc = Get-Process "DeepSeek Harness" | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1',
+    '  if ($null -ne $proc) {',
+    '    $bmp = New-Object System.Drawing.Bitmap 16,16',
+    '    $graphics = [System.Drawing.Graphics]::FromImage($bmp)',
+    '    $graphics.Clear([System.Drawing.Color]::Transparent)',
+    '    $graphics.FillEllipse([System.Drawing.Brushes]::LimeGreen, 5, 5, 6, 6)',
+    '    $icon = $bmp.GetHicon()',
+    '    [DshTaskbarNotify]::Set($proc.MainWindowHandle, $icon, "DSH 有新消息")',
+    '    for ($i = 0; $i -lt 300; $i++) {',
+    '      Start-Sleep -Seconds 1',
+    '      if ([DshTaskbarNotify]::GetForegroundWindow() -eq $proc.MainWindowHandle) { break }',
+    '    }',
+    '    [DshTaskbarNotify]::Set($proc.MainWindowHandle, [IntPtr]::Zero, "")',
+    '    $graphics.Dispose()',
+    '    $bmp.Dispose()',
+    '  }',
+    '} catch { }',
+  ].join('\n')
+  execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, DSH_NOTIFY_TITLE: title, DSH_NOTIFY_BODY: body },
+    windowsHide: true,
+    timeout: 360_000,
+  }, () => {})
+}
 
 /** Tool loop budget per bot turn. */
 const MAX_TOOL_ROUNDS = 32
@@ -1198,7 +1278,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.6.9',
+        version: '0.7.1',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1212,6 +1292,12 @@ export function apply(ctx) {
         userAgent,
         version: text(payload.version, 20),
       }
+      return { ok: true }
+    }
+    if (action === 'notify') {
+      const title = text(payload.title, 120) || '群聊'
+      const body = text(payload.body, 300) || '本轮已结束'
+      showWindowsNotification(title, body)
       return { ok: true }
     }
     if (action === 'create') {

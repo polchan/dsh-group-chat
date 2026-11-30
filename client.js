@@ -62,6 +62,7 @@ window.__ModuleLoader__.load({
       modelError: '模型报错',
       close: '关闭',
       errorLegacy: '这条旧记录只保存了退出码，没有命令和输出；新执行的错误会保留完整原因。',
+      notifyDone: '已发言完毕',
       queued: '{n} 条消息已排队，当前执行结束后自动发送',
       sending: '正在输入',
       stop: '停止',
@@ -165,6 +166,7 @@ window.__ModuleLoader__.load({
       modelError: 'Model error',
       close: 'Close',
       errorLegacy: 'This old record only kept the exit code. New failures keep the command and output.',
+      notifyDone: 'finished speaking',
       queued: '{n} message(s) queued; they will be sent after the current run finishes',
       sending: 'typing',
       stop: 'Stop',
@@ -1214,6 +1216,38 @@ window.__ModuleLoader__.load({
         agentWaiters.current.set(memberId, { resolve, reject, timeout })
       })
 
+      /** Windows/Electron notification when every bot in this turn has settled. */
+      const notifyTurnDone = async (room, responders) => {
+        const last = [...room.messages].reverse().find(message =>
+          message.role === 'bot' && message.agentLog !== true && typeof message.text === 'string' && message.text.length > 0)
+        const names = responders.map(member => member?.name).filter(Boolean).join('、')
+        const body = last === undefined
+          ? `${names.length > 0 ? names : 'Bot'} ${t('notifyDone')}`
+          : `${last.name}：${last.text.slice(0, 140)}`
+        try {
+          await api({ action: 'notify', title: `群聊「${room.name}」`, body })
+          return
+        } catch {
+          // Fall back to the browser notification API below.
+        }
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
+        try {
+          const notification = new Notification(`群聊「${room.name}」`, {
+            body,
+            tag: `dsh-group-chat-${room.id}`,
+            renotify: true,
+            silent: false,
+          })
+          notification.onclick = () => {
+            window.focus()
+            setSelectedId(room.id)
+            notification.close()
+          }
+        } catch {
+          // The host may reject notifications; keep the room usable.
+        }
+      }
+
       const deliver = async (target, text, mentions, restoreDraft) => {
         const responders = mentions.length > 0
           ? target.members.filter(member => mentions.includes(member.id))
@@ -1229,11 +1263,13 @@ window.__ModuleLoader__.load({
         setSendingGroupId(target.id)
         optimistic(target, text)
         setTypingNames(responders.filter(member => member !== undefined && member.isAgent !== true).map(member => member.name))
+        let settledRoom = target
         try {
           const payload = await api({ action: 'send', groupId: target.id, text, mentions })
           setData(payload)
           const room = payload.state.groups.find(candidate => candidate.id === target.id)
           if (room !== undefined) {
+            settledRoom = room
             let currentRoom = room
             for (const member of agentMembers) {
               if (stopRequested.current) break
@@ -1268,6 +1304,9 @@ window.__ModuleLoader__.load({
                 setAgentPending(current => current.filter(id => id !== member.id))
               }
             }
+            const settled = await refresh().catch(() => undefined)
+            settledRoom = settled?.state.groups.find(candidate => candidate.id === target.id) ?? settledRoom
+            if (!stopRequested.current) void notifyTurnDone(settledRoom, responders)
           }
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
@@ -1952,7 +1991,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.6.9' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.1' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

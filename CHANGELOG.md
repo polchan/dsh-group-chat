@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v0.7.1
+
+- Add a Windows tray/balloon notification fallback in the Host (`NotifyIcon`), because the DSH renderer may deny the Web Notification permission.
+- Keep the browser notification as a secondary fallback.
+
+## v0.7.0
+
+- Show a Windows/Electron desktop notification when all bots in a room turn have finished.
+- The notification includes the room name and the last reply preview; clicking it focuses the room.
+- Request notification permission on the first send.
+
 ## v0.6.9
 
 - Wait for each Agent's `agent-end` (`turn/end`) before starting the next Agent, so Agent runs are truly sequential instead of merely queueing prompts together.
