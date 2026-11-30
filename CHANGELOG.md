@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v0.7.2
+
+- Notify for any root DSH session turn end, not only group-chat turns.
+- Notify when an Agent asks a `user-questions` question and waits for the user's choice.
+- Notifications use DSH's Windows toast identity and taskbar badge; background-only notifications avoid interrupting a focused DSH window.
+
 ## v0.7.1
 
 - Add a Windows tray/balloon notification fallback in the Host (`NotifyIcon`), because the DSH renderer may deny the Web Notification permission.

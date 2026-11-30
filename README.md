@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.7.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.7.2** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -18,7 +18,7 @@
 - **发送队列**：Agent 或普通 Bot 还在生成时，可以继续输入并发送；消息会在当前执行结束后按顺序自动发出。
 - **复制 / 分叉**：每条消息下方都有「复制」和「分叉」。分叉会以该消息为终点复制群历史，创建一个成员配置相同的新群，后续消息清空，Agent 会话重新开始。
 - **顺序讨论与执行记录归属**：全员模式下 Agent 逐个执行，后一个会等前一个的 `turn/end` 后才启动；每个 Agent 的执行记录显示在对应最终消息的卡片下方。
-- **桌面通知**：一轮群聊全部结束后，通过 Windows/Electron 通知提醒；Host 用临时 NotifyIcon 弹出托盘/系统通知，浏览器 Notification 作为回退。
+- **全局完成/提问通知**：DSH 任意根会话回合结束时，如果 DSH 不在前台，就弹 DSH 原生通知并亮任务栏绿点；Agent 通过 `ask_user_question` 等待选择时也会提示。
 - **停止与超时**：停止会清空本地发送队列和 Agent 状态；普通 Bot 单次模型请求超过 180 秒会超时，避免整个群一直卡住。
 - **错误详情弹窗**：点击红色工具/模型错误标签，可查看失败命令、退出码和 stderr 输出。
 - **流式回复**：模型 token 通过 SSE 实时推到气泡里，不用等整段生成完。
@@ -160,7 +160,7 @@ node --check client.js
 - **Message queue**: while an Agent or normal bot is still running, keep typing and sending; queued messages are delivered in order after the current run finishes.
 - **Copy / Fork**: every message has Copy and Fork. Fork copies the room history up to that message into a new room with the same members, clears later messages, and starts fresh Agent sessions.
 - **Sequential discussion and nested logs**: in all mode, each Agent waits for the previous Agent's `turn/end` before starting. Each Agent's execution log is rendered under its own final message card.
-- **Desktop notification**: when a room turn finishes, a Windows/Electron notification shows the room name and a preview of the last reply; click it to focus the room.
+- **Global completion/question notifications**: when any root DSH session finishes while DSH is unfocused, show a DSH-native toast and taskbar badge; notify when an Agent waits for `ask_user_question` input.
 - **Stop and timeout**: Stop clears the local send queue and Agent pending state. Each normal-bot model round times out after 180 seconds so one stuck provider cannot block the room.
 - **Error details**: click a red tool/model error tag to inspect the failed command, exit code, and stderr output.
 - **Streaming replies**: tokens arrive over SSE and render into the bubble while the model is still generating.

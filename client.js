@@ -1225,7 +1225,7 @@ window.__ModuleLoader__.load({
           ? `${names.length > 0 ? names : 'Bot'} ${t('notifyDone')}`
           : `${last.name}：${last.text.slice(0, 140)}`
         try {
-          await api({ action: 'notify', title: `群聊「${room.name}」`, body })
+          await api({ action: 'notify', title: `群聊「${room.name}」`, body, onlyWhenUnfocused: false })
           return
         } catch {
           // Fall back to the browser notification API below.
@@ -1991,7 +1991,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.1' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.2' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.7.1).
+ * Host half of the Group chat bundle (v0.7.2).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -49,18 +49,32 @@ const CATALOG_TTL = 60_000
  * @param {string} title - notification title.
  * @param {string} body - notification body.
  */
-function showWindowsNotification(title, body) {
+function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
   if (process.platform !== 'win32') return
+  const logFile = join(resolveHome(), 'group-chat', 'notify.log')
+  const log = line => {
+    try {
+      mkdirSync(dirname(logFile), { recursive: true })
+      appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, 'utf8')
+    } catch {
+      // Diagnostics must never break a notification.
+    }
+  }
+  log(`notify title=${JSON.stringify(title)} onlyWhenUnfocused=${String(onlyWhenUnfocused)}`)
   const script = [
     'Add-Type -AssemblyName System.Drawing',
-    '$title = [System.Security.SecurityElement]::Escape($env:DSH_NOTIFY_TITLE)',
-    '$body = [System.Security.SecurityElement]::Escape($env:DSH_NOTIFY_BODY)',
+    "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DshNotifyForeground { [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); }'",
+    '$dsh = Get-Process "DeepSeek Harness" | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1',
+    "if ($env:DSH_NOTIFY_ONLY_UNFOCUSED -eq '1' -and $null -ne $dsh -and [DshNotifyForeground]::GetForegroundWindow() -eq $dsh.MainWindowHandle) { exit }",
+    '$title = (($env:DSH_NOTIFY_TITLE -replace "[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]", " ").Trim())',
+    '$body = (($env:DSH_NOTIFY_BODY -replace "[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]", " ").Trim())',
     'try {',
     '  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null',
-    '  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null',
-    '  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
-    "  $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>' + $title + '</text><text>' + $body + '</text></binding></visual></toast>')",
-    '  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)',
+    '  $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)',
+    '  $nodes = $template.GetElementsByTagName("text")',
+    '  $nodes.Item(0).AppendChild($template.CreateTextNode($title)) > $null',
+    '  $nodes.Item(1).AppendChild($template.CreateTextNode($body)) > $null',
+    '  $toast = [Windows.UI.Notifications.ToastNotification]::new($template)',
     '  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("com.deepseek.dsh").Show($toast)',
     '} catch { }',
     'try {',
@@ -116,10 +130,18 @@ function showWindowsNotification(title, body) {
     '} catch { }',
   ].join('\n')
   execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    env: { ...process.env, DSH_NOTIFY_TITLE: title, DSH_NOTIFY_BODY: body },
+    env: {
+      ...process.env,
+      DSH_NOTIFY_TITLE: title,
+      DSH_NOTIFY_BODY: body,
+      DSH_NOTIFY_ONLY_UNFOCUSED: onlyWhenUnfocused ? '1' : '0',
+    },
     windowsHide: true,
     timeout: 360_000,
-  }, () => {})
+  }, (error, stdout, stderr) => {
+    if (error !== null) log(`child-error=${error.message}`)
+    if (typeof stderr === 'string' && stderr.trim().length > 0) log(`stderr=${stderr.trim().slice(0, 1000)}`)
+  })
 }
 
 /** Tool loop budget per bot turn. */
@@ -976,6 +998,8 @@ export function apply(ctx) {
   const state = loadState()
   const running = new Map()
   const agentPending = new Map()
+  const lastSessionText = new Map()
+  const questionNotified = new Set()
   const subscribers = new Map()
   let catalogCache
   let clientReady
@@ -1278,7 +1302,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.7.1',
+        version: '0.7.2',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1297,7 +1321,7 @@ export function apply(ctx) {
     if (action === 'notify') {
       const title = text(payload.title, 120) || '群聊'
       const body = text(payload.body, 300) || '本轮已结束'
-      showWindowsNotification(title, body)
+      showWindowsNotification(title, body, payload.onlyWhenUnfocused === true)
       return { ok: true }
     }
     if (action === 'create') {
@@ -1600,6 +1624,44 @@ export function apply(ctx) {
   }), 'group-chat: live agent stream')
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     const sessionId = String(session.id)
+    if (event.type === 'assistant/message') {
+      const content = event.data?.message?.content
+      const replyText = Array.isArray(content)
+        ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n').trim()
+        : ''
+      if (replyText.length > 0) lastSessionText.set(sessionId, replyText)
+    }
+    if (event.type === 'turn/end') {
+      if (agentOwner(sessionId) === undefined
+        && session.header?.origin !== 'subagent'
+        && event.data?.reason?.kind !== 'aborted') {
+        showWindowsNotification(
+          'DSH · 会话完成',
+          lastSessionText.get(sessionId)?.slice(0, 200) || '会话已完成',
+          true,
+        )
+      }
+      lastSessionText.delete(sessionId)
+    }
+    if (event.type === 'tool/call' && event.data?.name === 'ask_user_question') {
+      const callId = String(event.data.id ?? '')
+      if (callId.length === 0 || !questionNotified.has(callId)) {
+        if (callId.length > 0) {
+          questionNotified.add(callId)
+          if (questionNotified.size > 200) questionNotified.clear()
+        }
+        let prompt = 'Agent 正在等待你的回答'
+        try {
+          const args = JSON.parse(String(event.data.arguments ?? '{}'))
+          const first = Array.isArray(args.questions) ? args.questions[0] : undefined
+          if (typeof first?.header === 'string' && first.header.length > 0) prompt = first.header
+          else if (typeof first?.question === 'string' && first.question.length > 0) prompt = first.question
+        } catch {
+          // Keep the generic prompt when the arguments are not valid JSON yet.
+        }
+        showWindowsNotification('DSH · 需要你的选择', prompt.slice(0, 200), true)
+      }
+    }
     if (!agentPending.has(sessionId)) return
     if (event.type === 'assistant/message') appendAgentMessage(sessionId, event)
     else if (event.type === 'tool/call') {
@@ -1623,6 +1685,22 @@ export function apply(ctx) {
         || event.data?.reason?.kind === 'blocked' ? 'error' : 'done')
     }
   }), 'group-chat: agent session events')
+  ctx.effect(() => ctx.on('user-questions/request', (request, next) => {
+    const question = request?.questions?.[0]
+    const key = String(request?.wait?.callId ?? '')
+    if (question !== undefined && (key.length === 0 || !questionNotified.has(key))) {
+      if (key.length > 0) {
+        questionNotified.add(key)
+        if (questionNotified.size > 200) questionNotified.clear()
+      }
+      showWindowsNotification(
+        'DSH · 需要你的选择',
+        String(question.header ?? question.question ?? 'Agent 正在等待你的回答').slice(0, 200),
+        true,
+      )
+    }
+    return typeof next === 'function' ? next() : undefined
+  }, { global: true }), 'group-chat: user question notifications')
   ctx.effect(() => ctx.on('llm/adapters-updated', () => {
     catalogCache = undefined
   }), 'group-chat: invalidate model catalog')
