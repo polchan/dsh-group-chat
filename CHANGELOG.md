@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented here.
 
+## v0.8.6
+
+- Show failures only through the header `⚠ 执行失败 · N` button and its detail dialog.
+- Remove the in-transcript failure line.
+
+## v0.8.5
+
+- Add a header failure button with a detail dialog.
+
+## v0.8.4
+
+- Treat Agent logs containing `执行中断或失败` as failures even when their persisted status is `done`.
+- Exclude those logs from the normal execution stack and keep them in the collapsible summary.
+
+## v0.8.3
+
+- Keep a compact latest-failure summary when no current-round failure can be matched, instead of hiding every failure.
+- Still show all failures from the latest user round when they exist.
+
+## v0.8.2
+
+- Hide every failed Agent log from the regular execution stack, including unpaired historical failures.
+- Only the latest round's failures remain in the collapsible summary row.
+
+## v0.8.1
+
+- Keep only failed Agent runs from the latest user round.
+- Collapse all those failures into one expandable summary row instead of one card per failure.
+
+## v0.8.0
+
+- Add per-member reply rounds (1–5).
+- All-member mode now runs rounds in A1 → B1 → A2 → B2 order; later rounds see earlier replies.
+- Apply the same round order to normal bots and Agent members.
+
 ## v0.7.4
 
 - Add per-room unread dots in the group chat room list.

@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.7.4).
+ * Host half of the Group chat bundle (v0.8.6).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -312,6 +312,7 @@ function normalizeMember(raw, index) {
     persona: text(raw.persona, 4000),
     isLead: raw.isLead === true,
     isAgent: raw.isAgent === true,
+    replyRounds: clamp(raw.replyRounds, 1, 5, 1),
     sessionId: text(raw.sessionId, 100),
   }
 }
@@ -1258,10 +1259,17 @@ export function apply(ctx) {
         }
         return
       }
-      const queue = responders.map(bot => ({ bot }))
+      const maxRounds = Math.max(1, ...responders.map(bot => bot.replyRounds ?? 1))
+      const queue = []
+      for (let round = 0; round < maxRounds; round += 1) {
+        for (const bot of responders) {
+          if ((bot.replyRounds ?? 1) > round) queue.push({ bot, round })
+        }
+      }
+      const configuredTurns = queue.length
       const cap = group.botMentions
-        ? Math.max(group.maxBotTurns, responders.length)
-        : responders.length
+        ? Math.max(group.maxBotTurns, configuredTurns) + 4
+        : configuredTurns
       let botTurns = 0
       let dropped = false
       while (queue.length > 0) {
@@ -1321,7 +1329,7 @@ export function apply(ctx) {
             dropped = true
             break
           }
-          if (!queue.some(item => item.bot.id === member.id)) queue.push({ bot: member })
+          if (!queue.some(item => item.bot.id === member.id)) queue.push({ bot: member, round: 1 })
         }
       }
       if (dropped) {
@@ -1350,7 +1358,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.7.4',
+        version: '0.8.6',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),

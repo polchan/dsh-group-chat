@@ -99,7 +99,9 @@ window.__ModuleLoader__.load({
       botMentions: '允许机器人互相 @',
       botMentionsHint: '机器人回复里 @ 其他成员时，对方会自动接话。',
       maxBotTurns: '连续回复上限',
-      maxBotTurnsHint: '一条用户消息最多触发多少条机器人回复（1–8）。',
+      maxBotTurnsHint: '一条用户消息最多触发多少条机器人回复（每个成员至少按自己的轮数执行）。',
+      replyRounds: '回复轮数',
+      replyRoundsHint: '这个成员每轮讨论会回复几次（1–5）。',
       toolsBadge: '工具',
       shellBadge: 'Shell',
       mentionsBadge: '互相 @',
@@ -112,6 +114,7 @@ window.__ModuleLoader__.load({
       agentError: 'Agent 启动失败',
       review: '请群友检查',
       agentLogs: 'Agent 执行记录',
+      failedLogs: '执行失败',
     }
 
     const en = {
@@ -204,7 +207,9 @@ window.__ModuleLoader__.load({
       botMentions: 'Allow bot-to-bot @',
       botMentionsHint: 'When a bot @mentions another member, that member continues the discussion.',
       maxBotTurns: 'Reply cap',
-      maxBotTurnsHint: 'Maximum bot replies per user message, including the first replies (1–8).',
+      maxBotTurnsHint: 'Maximum bot turns per user message; each member gets at least its own reply rounds.',
+      replyRounds: 'Reply rounds',
+      replyRoundsHint: 'How many times this member speaks per discussion (1–5).',
       toolsBadge: 'Tools',
       shellBadge: 'Shell',
       mentionsBadge: 'Bot @',
@@ -217,6 +222,7 @@ window.__ModuleLoader__.load({
       agentError: 'Agent failed to start',
       review: 'Ask the room to review',
       agentLogs: 'Agent execution log',
+      failedLogs: 'Failed runs',
     }
 
     const MODES = ['lead', 'all', 'mention']
@@ -663,6 +669,17 @@ window.__ModuleLoader__.load({
             onChange: event => onChange({ ...member, persona: event.target.value }),
           }),
         ),
+        h('div', { className: 'gc-member-options' },
+          h('label', { className: 'gc-field gc-field-compact' },
+            h('span', { className: 'gc-label' }, t('replyRounds')),
+            h('select', {
+              className: 'gc-select',
+              value: String(member.replyRounds ?? 1),
+              onChange: event => onChange({ ...member, replyRounds: Number(event.target.value) }),
+            }, [1, 2, 3, 4, 5].map(count => h('option', { key: count, value: String(count) }, String(count)))),
+          ),
+          h('span', { className: 'gc-hint' }, t('replyRoundsHint')),
+        ),
         h(ToggleRow, {
           label: t('agentMember'),
           hint: t('agentMemberHint'),
@@ -716,6 +733,7 @@ window.__ModuleLoader__.load({
           model: route.model,
           persona: '',
           isLead: false,
+          replyRounds: 1,
         }
         return { ...current, members: [...current.members, member] }
       })
@@ -1030,6 +1048,35 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** One compact line that expands all failed runs from the latest round. */
+    function FailedLogsSummary({ t, logs, onReview, onCopy, onFork, copiedId, forkingId }) {
+      const [open, setOpen] = useState(false)
+      if (logs.length === 0) return undefined
+      return h('section', { className: 'gc-failed-summary' },
+        h('button', {
+          type: 'button',
+          className: 'gc-failed-head',
+          'aria-expanded': open,
+          onClick: () => setOpen(current => !current),
+        },
+          h('span', {}, `⚠ ${t('failedLogs')} · ${logs.length}`),
+          h('span', { className: 'gc-failed-chevron', 'aria-hidden': true }, open ? '▾' : '▸'),
+        ),
+        open ? h('div', { className: 'gc-failed-body' },
+          logs.map(log => h(LogCard, {
+            key: log.id,
+            t,
+            message: log,
+            onReview,
+            onCopy,
+            onFork,
+            copied: copiedId === log.id,
+            forking: forkingId === log.id,
+          })),
+        ) : undefined,
+      )
+    }
+
     /** One transcript row. */
     function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking, agentLog, agentLogCopied, agentLogForking }) {
       if (message.agentLog === true || message.role === 'log') {
@@ -1136,6 +1183,7 @@ window.__ModuleLoader__.load({
       const [editorError, setEditorError] = useState('')
       const [busyAction, setBusyAction] = useState('')
       const [errorDetail, setErrorDetail] = useState(undefined)
+      const [failedOpen, setFailedOpen] = useState(false)
       const scrollRef = useRef(null)
       const inputRef = useRef(null)
       const stopRequested = useRef(false)
@@ -1144,8 +1192,11 @@ window.__ModuleLoader__.load({
       const models = data?.models ?? []
       const groups = data?.state?.groups ?? []
       const group = groups.find(candidate => candidate.id === selectedId)
+      const isFailedLog = message => (message.agentLog === true || message.role === 'log')
+        && (message.status === 'error' || String(message.text ?? '').includes('执行中断或失败'))
       const logForMessage = new Map()
       const pairedLogIds = new Set()
+      const failedLogIds = new Set()
       if (group !== undefined) {
         const pendingByMember = new Map()
         for (const message of group.messages) {
@@ -1158,12 +1209,27 @@ window.__ModuleLoader__.load({
             pendingByMember.delete(message.memberId)
             logForMessage.set(message.id, log)
             pairedLogIds.add(log.id)
+            if (isFailedLog(log)) failedLogIds.add(log.id)
           }
         }
       }
+      const lastUser = group === undefined ? undefined : [...group.messages].reverse().find(message => message.role === 'user')
+      const lastUserAt = lastUser?.at ?? ''
+      const allFailedLogs = group === undefined
+        ? []
+        : group.messages.filter(isFailedLog)
+      const currentRoundFailedLogs = allFailedLogs.filter(message =>
+        lastUserAt.length > 0 && String(message.at) >= String(lastUserAt))
+      const failedLogs = currentRoundFailedLogs.length > 0
+        ? currentRoundFailedLogs
+        : allFailedLogs.slice(-1)
+      for (const log of failedLogs) failedLogIds.add(log.id)
       const agentLogs = group === undefined
         ? []
-        : group.messages.filter(message => (message.agentLog === true || message.role === 'log') && !pairedLogIds.has(message.id))
+        : group.messages.filter(message => (message.agentLog === true || message.role === 'log')
+          && !isFailedLog(message)
+          && !pairedLogIds.has(message.id)
+          && !failedLogIds.has(message.id))
       const visibleMessages = group === undefined
         ? []
         : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
@@ -1355,6 +1421,13 @@ window.__ModuleLoader__.load({
               ? []
               : [target.members.find(member => member.isLead) ?? target.members[0]]
         const agentMembers = responders.filter(member => member !== undefined && member.isAgent === true)
+        const agentTurns = []
+        const maxAgentRounds = Math.max(1, ...agentMembers.map(member => member.replyRounds ?? 1))
+        for (let round = 0; round < maxAgentRounds; round += 1) {
+          for (const member of agentMembers) {
+            if ((member.replyRounds ?? 1) > round) agentTurns.push(member)
+          }
+        }
         stopRequested.current = false
         setError('')
         setSending(true)
@@ -1369,7 +1442,7 @@ window.__ModuleLoader__.load({
           if (room !== undefined) {
             settledRoom = room
             let currentRoom = room
-            for (const member of agentMembers) {
+            for (const member of agentTurns) {
               if (stopRequested.current) break
               setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
               try {
@@ -1524,6 +1597,7 @@ window.__ModuleLoader__.load({
                 id: 'new-a', name: chinese ? '小深' : 'Alex', emoji: '🐳', color: '#3b82f6',
                 provider: first.provider, model: first.model, isLead: true,
                 isAgent: false, sessionId: '',
+                replyRounds: 1,
                 persona: chinese
                   ? '理性、直接，擅长把复杂问题拆成可执行的步骤。'
                   : 'Pragmatic and direct; turns messy problems into concrete next steps.',
@@ -1532,6 +1606,7 @@ window.__ModuleLoader__.load({
                 id: 'new-b', name: chinese ? '小析' : 'Sam', emoji: '🦊', color: '#8b5cf6',
                 provider: second.provider, model: second.model, isLead: false,
                 isAgent: false, sessionId: '',
+                replyRounds: 1,
                 persona: chinese
                   ? '怀疑派，喜欢指出风险和反例，但会给替代方案。'
                   : 'Skeptical; spots risks and counterexamples, but always offers an alternative.',
@@ -1740,6 +1815,12 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { className: 'gc-head-actions' },
+                  failedLogs.length > 0 ? h('button', {
+                    type: 'button',
+                    className: 'gc-fail-chip',
+                    title: t('failedLogs'),
+                    onClick: () => setFailedOpen(true),
+                  }, `⚠ ${t('failedLogs')} · ${failedLogs.length}`) : undefined,
                   h('button', { type: 'button', className: 'gc-icon-btn', 'aria-label': t('refresh'), title: t('refresh'), onClick: () => { void refresh() } }, h(Glyph, { name: 'refresh' })),
                   h('button', { type: 'button', className: 'gc-icon-btn', 'aria-label': t('settings'), title: t('settings'), onClick: openEdit }, h(Glyph, { name: 'settings' })),
                 ),
@@ -1761,13 +1842,17 @@ window.__ModuleLoader__.load({
                       }, `@${member.name}`)),
                     ),
                   )
-                  : visibleMessages.map(message => h(MessageRow, {
-                    key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
-                    onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
-                    agentLog: logForMessage.get(message.id),
-                    agentLogCopied: logForMessage.get(message.id) !== undefined && copiedId === logForMessage.get(message.id).id,
-                    agentLogForking: logForMessage.get(message.id) !== undefined && forkingId === logForMessage.get(message.id).id,
-                  })),
+                  : visibleMessages.map(message => {
+                    const agentLog = logForMessage.get(message.id)
+                    const visibleLog = agentLog === undefined || isFailedLog(agentLog) ? undefined : agentLog
+                    return h(MessageRow, {
+                      key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
+                      onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
+                      agentLog: visibleLog,
+                      agentLogCopied: visibleLog !== undefined && copiedId === visibleLog.id,
+                      agentLogForking: visibleLog !== undefined && forkingId === visibleLog.id,
+                    })
+                  }),
                 agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
                   h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
                   agentLogs.map(log => h(MessageRow, {
@@ -1836,6 +1921,22 @@ window.__ModuleLoader__.load({
               ),
             ),
         ),
+        failedOpen ? h(Modal, {
+          t,
+          title: `${t('failedLogs')} · ${failedLogs.length}`,
+          onClose: () => setFailedOpen(false),
+        }, h('div', { className: 'gc-failed-body gc-failed-modal-body' },
+          failedLogs.map(log => h(LogCard, {
+            key: log.id,
+            t,
+            message: log,
+            onReview: reviewRun,
+            onCopy: copyMessage,
+            onFork: forkMessage,
+            copied: copiedId === log.id,
+            forking: forkingId === log.id,
+          })),
+        )) : undefined,
         h(ErrorDialog, { t, detail: errorDetail, onClose: () => setErrorDetail(undefined) }),
         editor === undefined ? undefined : h(GroupEditor, {
           t,
@@ -1904,7 +2005,10 @@ window.__ModuleLoader__.load({
       .gc-head-meta { display: flex; align-items: center; gap: 7px; margin-top: 5px; font-size: 11px; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-head-people { display: flex; gap: 2px; margin-left: 4px; }
       .gc-head-people .gc-avatar { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff); }
-      .gc-head-actions { display: flex; gap: 4px; flex: none; }
+      .gc-head-actions { display: flex; gap: 4px; flex: none; align-items: center; }
+      .gc-fail-chip { display: inline-flex; align-items: center; gap: 3px; padding: 4px 8px; border: 1px solid #fecaca; border-radius: 999px; background: #fef2f2; color: #b91c1c; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; white-space: nowrap; }
+      .gc-fail-chip:hover { background: #fee2e2; }
+      .gc-failed-modal-body { max-height: 60vh; padding: 0; }
       .gc-mode-badge { padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-secondary, #5b6068); font-size: 10px; font-weight: 600; }
       .gc-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--dsw-alias-label-tertiary, #b6bac0); }
       .gc-transcript { flex: 1; min-height: 0; overflow: auto; padding: 20px 22px 8px; display: flex; flex-direction: column; gap: 14px; }
@@ -2050,6 +2154,10 @@ window.__ModuleLoader__.load({
       .gc-tool-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 9%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); }
       .gc-log { align-self: stretch; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 10px; background: var(--dsw-alias-card-fill, #f7f8fa); overflow: hidden; }
       .gc-log-stack { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l2, #d8dbe0); }
+      .gc-failed-summary { position: sticky; top: 0; z-index: 3; align-self: stretch; border: 1px solid #fecaca; border-radius: 10px; background: color-mix(in srgb, #ef4444 6%, var(--dsw-alias-card-fill, #fff)); overflow: hidden; }
+      .gc-failed-head { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 11px; border: 0; background: transparent; color: #b91c1c; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
+      .gc-failed-chevron { color: #b91c1c; }
+      .gc-failed-body { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow: auto; padding: 0 8px 8px; }
       .gc-log-stack-head { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-log-error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 35%, transparent); }
       .gc-log-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e5e7eb); font-size: 11px; cursor: pointer; user-select: none; }
@@ -2066,6 +2174,9 @@ window.__ModuleLoader__.load({
       .gc-member-agent { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 45%, var(--dsw-alias-border-l1, #e5e7eb)); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 4%, var(--dsw-alias-card-fill, #fafbfc)); }
       .gc-chip-agent { border-color: var(--dsw-alias-state-business-primary, #2563eb); color: var(--dsw-alias-state-business-primary, #2563eb); }
       .gc-badge-agent { background: color-mix(in srgb, #8b5cf6 12%, transparent); color: #7c3aed; }
+      .gc-member-options { display: flex; align-items: center; gap: 8px; }
+      .gc-field-compact { flex-direction: row; align-items: center; gap: 7px; }
+      .gc-field-compact .gc-select { width: 66px; }
       .gc-member-row { display: grid; grid-template-columns: 64px minmax(100px, 1fr) minmax(130px, 1.2fr) auto; gap: 8px; align-items: end; }
       .gc-field-emoji { width: 64px; }
       .gc-input-emoji { text-align: center; font-size: 17px; padding: 5px 4px; }
@@ -2096,7 +2207,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.7.4' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.8.6' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
