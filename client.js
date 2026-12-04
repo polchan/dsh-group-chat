@@ -115,6 +115,13 @@ window.__ModuleLoader__.load({
       review: '请群友检查',
       agentLogs: 'Agent 执行记录',
       failedLogs: '执行失败',
+      image: '图片',
+      openLink: '打开链接',
+      copyLink: '复制链接',
+      openFile: '打开',
+      openWith: '用其他应用打开…',
+      revealFile: '在资源管理器中显示',
+      copyPath: '复制绝对路径',
     }
 
     const en = {
@@ -223,6 +230,13 @@ window.__ModuleLoader__.load({
       review: 'Ask the room to review',
       agentLogs: 'Agent execution log',
       failedLogs: 'Failed runs',
+      image: 'Image',
+      openLink: 'Open link',
+      copyLink: 'Copy link',
+      openFile: 'Open',
+      openWith: 'Open with…',
+      revealFile: 'Show in Explorer',
+      copyPath: 'Copy absolute path',
     }
 
     const MODES = ['lead', 'all', 'mention']
@@ -1077,8 +1091,81 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Render Markdown links and local images as actionable content. */
+    function RichText({ t, text, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
+      const source = String(text ?? '')
+      const pattern = /!\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)\s*\)|\[([^\]]+)\]\(\s*(<[^>]+>|[^)\s]+)\s*\)/g
+      const nodes = []
+      let cursor = 0
+      let match
+      let index = 0
+      const cleanTarget = value => {
+        const trimmed = String(value ?? '').trim()
+        return trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed
+      }
+      while ((match = pattern.exec(source)) !== null) {
+        if (match.index > cursor) nodes.push(source.slice(cursor, match.index))
+        const image = match[1] !== undefined
+        const label = image ? match[1] : match[3]
+        const target = cleanTarget(image ? match[2] : match[4])
+        const external = /^(https?:|mailto:)/i.test(target)
+        if (image) {
+          const src = external ? target : `/group-chat/file?groupId=${encodeURIComponent(groupId)}&path=${encodeURIComponent(target)}`
+          nodes.push(h('a', {
+            key: `image-${index += 1}`,
+            className: 'gc-image-link',
+            href: external ? target : undefined,
+            target: external ? '_blank' : undefined,
+            rel: external ? 'noreferrer' : undefined,
+            title: target,
+            onClick: event => {
+              event.preventDefault()
+              if (onPreviewImage !== undefined) onPreviewImage({ src, alt: label || t('image'), path: target, external })
+              else if (!external) onOpenFile(target)
+            },
+            onContextMenu: event => {
+              event.preventDefault()
+              if (typeof onContextMenu === 'function') onContextMenu(event, { kind: 'file', path: target, label: label || t('image') })
+            },
+          }, h('img', { className: 'gc-msg-image', src, alt: label || t('image'), loading: 'lazy' })))
+        } else if (external) {
+          nodes.push(h('a', {
+            key: `link-${index += 1}`,
+            className: 'gc-text-link',
+            href: target,
+            target: '_blank',
+            rel: 'noreferrer',
+            onClick: event => {
+              event.preventDefault()
+              if (onOpenExternal !== undefined) onOpenExternal(target)
+              else window.open(target, '_blank', 'noopener,noreferrer')
+            },
+            onContextMenu: event => {
+              event.preventDefault()
+              if (typeof onContextMenu === 'function') onContextMenu(event, { kind: 'url', url: target, label })
+            },
+          }, label))
+        } else {
+          nodes.push(h('button', {
+            key: `file-${index += 1}`,
+            type: 'button',
+            className: 'gc-file-link',
+            title: target,
+            onClick: () => onOpenFile(target),
+            onContextMenu: event => {
+              event.preventDefault()
+              if (typeof onContextMenu === 'function') onContextMenu(event, { kind: 'file', path: target, label })
+            },
+          }, label))
+        }
+        cursor = pattern.lastIndex
+      }
+      if (cursor < source.length) nodes.push(source.slice(cursor))
+      return nodes.length === 0 ? source : nodes
+    }
+
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking, agentLog, agentLogCopied, agentLogForking }) {
+    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking, agentLog, agentLogCopied, agentLogForking, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
       if (message.agentLog === true || message.role === 'log') {
         return h(LogCard, { t, message, onReview, onCopy, onFork, copied, forking })
       }
@@ -1101,7 +1188,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: message.error === true ? 'gc-bubble gc-bubble-error' : streaming ? 'gc-bubble gc-bubble-streaming' : 'gc-bubble' },
             (message.text ?? '').length > 0
-              ? message.text
+              ? h(RichText, { t, text: message.text, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu })
               : streaming
                 ? h('span', { className: 'gc-thinking', 'aria-label': t('streaming') }, h('i'), h('i'), h('i'))
                 : '',
@@ -1184,6 +1271,8 @@ window.__ModuleLoader__.load({
       const [busyAction, setBusyAction] = useState('')
       const [errorDetail, setErrorDetail] = useState(undefined)
       const [failedOpen, setFailedOpen] = useState(false)
+      const [previewImage, setPreviewImage] = useState(undefined)
+      const [fileMenu, setFileMenu] = useState(undefined)
       const scrollRef = useRef(null)
       const inputRef = useRef(null)
       const stopRequested = useRef(false)
@@ -1234,6 +1323,23 @@ window.__ModuleLoader__.load({
         ? []
         : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
 
+      useEffect(() => {
+        if (fileMenu === undefined) return undefined
+        const close = event => {
+          if (event.target?.closest?.('.gc-context-menu') !== null && event.target?.closest?.('.gc-context-menu') !== undefined) return
+          setFileMenu(undefined)
+        }
+        const onKey = event => { if (event.key === 'Escape') close() }
+        document.addEventListener('pointerdown', close, true)
+        document.addEventListener('scroll', close, true)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('pointerdown', close, true)
+          document.removeEventListener('scroll', close, true)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [fileMenu])
+
       /** Read the Host state and keep the current selection when possible. */
       const refresh = useCallback(async () => {
         try {
@@ -1254,6 +1360,23 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { void refresh() }, [refresh])
+
+      useEffect(() => {
+        const open = groupId => {
+          const room = groups.find(candidate => candidate.id === groupId)
+          if (room === undefined) return
+          setSelectedId(groupId)
+          if (room.unread === true) markRead(groupId)
+        }
+        const pending = window.sessionStorage.getItem('gc-open-group')
+        if (pending !== null) {
+          open(pending)
+          window.sessionStorage.removeItem('gc-open-group')
+        }
+        const onOpen = event => open(String(event.detail ?? ''))
+        window.addEventListener('dsh-group-chat-open-group', onOpen)
+        return () => window.removeEventListener('dsh-group-chat-open-group', onOpen)
+      }, [groups])
 
       useEffect(() => {
         let source
@@ -1307,6 +1430,52 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setMentionIndex(0)
       }, [mentionQuery])
+
+      /** Open an external URL through the Host's default browser. */
+      const openUrl = url => {
+        setFileMenu(undefined)
+        void api({ action: 'open-url', url })
+          .catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))
+      }
+
+      /** Invoke one file-menu operation. */
+      const fileMenuAction = async (action, item) => {
+        setFileMenu(undefined)
+        try {
+          if (action === 'open-url') {
+            openUrl(item.url)
+            return
+          }
+          if (action === 'copy-url') {
+            await copyToClipboard(item.url)
+            return
+          }
+          if (action === 'copy-path') {
+            const payload = await api({ action: 'resolve-path', groupId: item.groupId, path: item.path })
+            await copyToClipboard(payload.path)
+            return
+          }
+          if (action === 'open') {
+            await api({ action: 'open-path', groupId: item.groupId, path: item.path })
+            return
+          }
+          if (action === 'open-with') {
+            await api({ action: 'open-with', groupId: item.groupId, path: item.path })
+            return
+          }
+          if (action === 'reveal') {
+            await api({ action: 'reveal-path', groupId: item.groupId, path: item.path })
+          }
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      /** Open one local file or directory from a message link. */
+      const openPath = (groupId, path) => {
+        void api({ action: 'open-path', groupId, path })
+          .catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))
+      }
 
       /** Clear one room's unread marker when the user opens it. */
       const markRead = groupId => {
@@ -1851,6 +2020,16 @@ window.__ModuleLoader__.load({
                       agentLog: visibleLog,
                       agentLogCopied: visibleLog !== undefined && copiedId === visibleLog.id,
                       agentLogForking: visibleLog !== undefined && forkingId === visibleLog.id,
+                      groupId: group.id,
+                      onOpenFile: path => openPath(group.id, path),
+                      onPreviewImage: image => setPreviewImage(image),
+                      onOpenExternal: url => openUrl(url),
+                      onContextMenu: (event, item) => setFileMenu({
+                        ...item,
+                        groupId: group.id,
+                        x: Math.min(event.clientX, window.innerWidth - 240),
+                        y: Math.min(event.clientY, window.innerHeight - 220),
+                      }),
                     })
                   }),
                 agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
@@ -1937,6 +2116,41 @@ window.__ModuleLoader__.load({
             forking: forkingId === log.id,
           })),
         )) : undefined,
+        fileMenu === undefined ? undefined : h('div', {
+          className: 'gc-context-menu',
+          role: 'menu',
+          style: { left: `${fileMenu.x}px`, top: `${fileMenu.y}px` },
+          onPointerDown: event => event.stopPropagation(),
+        },
+          fileMenu.kind === 'url' ? [
+            h('button', { key: 'open', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('open-url', fileMenu) }, t('openLink') || '打开链接'),
+            h('button', { key: 'copy', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('copy-url', fileMenu) }, t('copyLink') || '复制链接'),
+          ] : [
+            h('button', { key: 'open', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('open', fileMenu) }, t('openFile') || '打开'),
+            h('button', { key: 'with', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('open-with', fileMenu) }, t('openWith') || '用其他应用打开…'),
+            h('button', { key: 'reveal', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('reveal', fileMenu) }, t('revealFile') || '在资源管理器中显示'),
+            h('button', { key: 'copy', type: 'button', role: 'menuitem', onClick: () => fileMenuAction('copy-path', fileMenu) }, t('copyPath') || '复制绝对路径'),
+          ],
+        ),
+        previewImage === undefined ? undefined : h('div', {
+          className: 'gc-image-preview',
+          role: 'dialog',
+          'aria-label': t('image'),
+          onClick: () => setPreviewImage(undefined),
+        },
+          h('img', {
+            className: 'gc-image-preview-img',
+            src: previewImage.src,
+            alt: previewImage.alt,
+            onClick: event => event.stopPropagation(),
+          }),
+          h('button', {
+            type: 'button',
+            className: 'gc-image-preview-close',
+            'aria-label': t('close'),
+            onClick: () => setPreviewImage(undefined),
+          }, '×'),
+        ),
         h(ErrorDialog, { t, detail: errorDetail, onClose: () => setErrorDetail(undefined) }),
         editor === undefined ? undefined : h(GroupEditor, {
           t,
@@ -2021,6 +2235,16 @@ window.__ModuleLoader__.load({
       .gc-msg-model { font-size: 10px; color: var(--dsw-alias-label-tertiary, #9aa0a8); }
       .gc-msg-time { font-size: 10px; color: var(--dsw-alias-label-caption, #a8adb5); }
       .gc-bubble { padding: 9px 12px; border-radius: 12px; border-top-left-radius: 3px; background: var(--dsw-alias-card-fill, #f4f5f7); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .gc-image-link { display: inline-block; max-width: 100%; }
+      .gc-msg-image { display: block; max-width: min(100%, 380px); max-height: 300px; margin: 4px 0; border-radius: 8px; object-fit: contain; background: var(--dsw-alias-card-fill, #f4f5f7); }
+      .gc-text-link { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
+      .gc-file-link { display: inline; padding: 0; border: 0; background: none; color: #2563eb; font: inherit; line-height: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+      .gc-image-preview { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 36px; background: rgba(15, 18, 24, .78); cursor: zoom-out; }
+      .gc-image-preview-img { max-width: 92vw; max-height: 88vh; border-radius: 8px; box-shadow: 0 18px 60px rgba(0,0,0,.45); cursor: default; }
+      .gc-image-preview-close { position: absolute; top: 16px; right: 20px; width: 34px; height: 34px; border: 0; border-radius: 50%; background: rgba(255,255,255,.15); color: #fff; font-size: 22px; line-height: 1; cursor: pointer; }
+      .gc-context-menu { position: fixed; z-index: 90; display: flex; flex-direction: column; min-width: 210px; padding: 5px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 9px; background: var(--dsw-alias-bg-elevated, #fff); box-shadow: 0 10px 32px rgba(0,0,0,.18); }
+      .gc-context-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: #1f2329 !important; -webkit-text-fill-color: #1f2329; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+      .gc-context-menu button:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-msg-mine .gc-bubble { border-top-left-radius: 12px; border-top-right-radius: 3px; }
       .gc-bubble-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 10%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 30%, transparent); }
       .gc-system { align-self: center; max-width: 80%; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; text-align: center; }
@@ -2199,15 +2423,26 @@ window.__ModuleLoader__.load({
     `
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.session', 'workspaces', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.session', 'workspaces', 'uiWorkspace', 'layout', 'sidebarRight', 'sidebarRightTabs'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'group-chat: dictionaries')
         const t = ctx.locale.bind(NS)
+        const openExternal = url => {
+          try {
+            if (ctx.get('sidebarRightTabs')?.get('browser') !== undefined) {
+              ctx.sidebarRight.openTab('browser', { params: { url } })
+              return
+            }
+          } catch {
+            // Fall through to a normal browser window.
+          }
+          window.open(url, '_blank', 'noopener,noreferrer')
+        }
         /** Open the harness directory picker and return the chosen absolute path. */
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.8.6' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.9.7' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
@@ -2249,10 +2484,43 @@ window.__ModuleLoader__.load({
             throw error
           }
         }
+        ctx.effect(() => {
+          let source
+          try {
+            source = new EventSource('/group-chat/events')
+          } catch {
+            return undefined
+          }
+          const onChat = event => {
+            try {
+              const payload = JSON.parse(event.data)
+              if (payload.type !== 'open-target' || payload.target === undefined) return
+              if (payload.target.kind === 'session' && typeof payload.target.sessionId === 'string') {
+                const workspace = (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined) ?? ctx.uiWorkspace
+                if (typeof workspace?.openSession === 'function') workspace.openSession(payload.target.sessionId)
+                const layout = (typeof ctx.get === 'function' ? ctx.get('layout') : undefined) ?? ctx.layout
+                if (typeof layout?.selectPanel === 'function') layout.selectPanel(null)
+              }
+              if (payload.target.kind === 'group' && typeof payload.target.groupId === 'string') {
+                window.sessionStorage.setItem('gc-open-group', payload.target.groupId)
+                window.dispatchEvent(new CustomEvent('dsh-group-chat-open-group', { detail: payload.target.groupId }))
+                const layout = (typeof ctx.get === 'function' ? ctx.get('layout') : undefined) ?? ctx.layout
+                if (typeof layout?.selectPanel === 'function') layout.selectPanel(PANEL_ID)
+              }
+            } catch {
+              // Ignore malformed events.
+            }
+          }
+          source.addEventListener('chat', onChat)
+          return () => {
+            source.removeEventListener('chat', onChat)
+            source.close()
+          }
+        }, 'group-chat: open notification target')
         ctx.slots.inject('main', () => ctx.slots.register({          name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory }),
+          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory, openExternal }),
         }, GroupChatPanel))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',

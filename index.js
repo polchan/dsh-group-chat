@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.8.6).
+ * Host half of the Group chat bundle (v0.9.7).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -20,6 +20,7 @@ export const inject = ['llm', 'webServer']
 
 /** JSON API path. */
 const API_PATH = '/group-chat/api'
+const FILE_PATH = '/group-chat/file'
 
 /** Server-Sent Events path. */
 const EVENTS_PATH = '/group-chat/events'
@@ -48,8 +49,10 @@ const CATALOG_TTL = 60_000
  * permission is unavailable inside the DSH renderer.
  * @param {string} title - notification title.
  * @param {string} body - notification body.
+ * @param {boolean} onlyWhenUnfocused - skip while DSH is foreground.
+ * @param {object} target - optional click target: `{kind:'session',sessionId}` or `{kind:'group',groupId}`.
  */
-function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
+function showWindowsNotification(title, body, onlyWhenUnfocused = false, target = undefined) {
   if (process.platform !== 'win32') return
   const logFile = join(resolveHome(), 'group-chat', 'notify.log')
   const log = line => {
@@ -60,7 +63,7 @@ function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
       // Diagnostics must never break a notification.
     }
   }
-  log(`notify title=${JSON.stringify(title)} onlyWhenUnfocused=${String(onlyWhenUnfocused)}`)
+  log(`notify title=${JSON.stringify(title)} onlyWhenUnfocused=${String(onlyWhenUnfocused)}${target === undefined ? '' : ` target=${JSON.stringify(target)}`}`)
   const script = [
     'Add-Type -AssemblyName System.Drawing',
     "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DshNotifyForeground { [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); }'",
@@ -74,6 +77,8 @@ function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
     '  $nodes = $template.GetElementsByTagName("text")',
     '  $nodes.Item(0).AppendChild($template.CreateTextNode($title)) > $null',
     '  $nodes.Item(1).AppendChild($template.CreateTextNode($body)) > $null',
+    '  $template.DocumentElement.SetAttribute("launch", "dsh://open")',
+    '  $template.DocumentElement.SetAttribute("activationType", "protocol")',
     '  $toast = [Windows.UI.Notifications.ToastNotification]::new($template)',
     '  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("com.deepseek.dsh").Show($toast)',
     '} catch { }',
@@ -119,9 +124,16 @@ function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
     '    $graphics.FillEllipse([System.Drawing.Brushes]::LimeGreen, 5, 5, 6, 6)',
     '    $icon = $bmp.GetHicon()',
     '    [DshTaskbarNotify]::Set($proc.MainWindowHandle, $icon, "DSH 有新消息")',
-    '    for ($i = 0; $i -lt 300; $i++) {',
+    '    $startedFocused = [DshTaskbarNotify]::GetForegroundWindow() -eq $proc.MainWindowHandle',
+    '    for ($i = 0; $i -lt 900; $i++) {',
     '      Start-Sleep -Seconds 1',
-    '      if ([DshTaskbarNotify]::GetForegroundWindow() -eq $proc.MainWindowHandle) { break }',
+    '      if ([DshTaskbarNotify]::GetForegroundWindow() -eq $proc.MainWindowHandle) {',
+    "        $trigger = $env:DSH_NOTIFY_TRIGGER_ON_FOCUS -eq '1' -or ($env:DSH_NOTIFY_TRIGGER_ON_FOCUS -eq 'auto' -and -not $startedFocused)",
+    '        if ($trigger -and $env:DSH_NOTIFY_TARGET -and $env:DSH_NOTIFY_ACTIVATION_FILE) {',
+    '          try { [System.IO.File]::WriteAllText($env:DSH_NOTIFY_ACTIVATION_FILE, $env:DSH_NOTIFY_TARGET) } catch { }',
+    '        }',
+    '        break',
+    '      }',
     '    }',
     '    [DshTaskbarNotify]::Set($proc.MainWindowHandle, [IntPtr]::Zero, "")',
     '    $graphics.Dispose()',
@@ -135,9 +147,14 @@ function showWindowsNotification(title, body, onlyWhenUnfocused = false) {
       DSH_NOTIFY_TITLE: title,
       DSH_NOTIFY_BODY: body,
       DSH_NOTIFY_ONLY_UNFOCUSED: onlyWhenUnfocused ? '1' : '0',
+      DSH_NOTIFY_TRIGGER_ON_FOCUS: onlyWhenUnfocused ? '1' : 'auto',
+      ...target === undefined ? {} : {
+        DSH_NOTIFY_TARGET: JSON.stringify(target),
+        DSH_NOTIFY_ACTIVATION_FILE: join(resolveHome(), 'group-chat', 'activation.json'),
+      },
     },
     windowsHide: true,
-    timeout: 360_000,
+    timeout: 960_000,
   }, (error, stdout, stderr) => {
     if (error !== null) log(`child-error=${error.message}`)
     if (typeof stderr === 'string' && stderr.trim().length > 0) log(`stderr=${stderr.trim().slice(0, 1000)}`)
@@ -230,6 +247,105 @@ const SHELL_TOOL = {
     required: ['command'],
     additionalProperties: false,
   },
+}
+
+/** Resolve one link target against a room workspace. */
+function resolveRoomPath(workspace, raw) {
+  let value = String(raw ?? '').trim()
+  if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
+  if (value.startsWith('file://')) {
+    try {
+      value = decodeURIComponent(value.slice('file://'.length))
+    } catch {
+      // Keep the raw spelling when the URI is malformed.
+    }
+  }
+  if (value.length === 0) return undefined
+  const target = isAbsolute(value) ? resolve(value) : resolve(workspace, value)
+  if (existsSync(target)) return target
+  const withoutAnchor = value.split('#')[0]
+  if (withoutAnchor.length > 0 && withoutAnchor !== value) {
+    const anchored = isAbsolute(withoutAnchor) ? resolve(withoutAnchor) : resolve(workspace, withoutAnchor)
+    if (existsSync(anchored)) return anchored
+  }
+  return undefined
+}
+
+/** Open a local path with the operating system default application. */
+function openLocalFile(target) {
+  if (process.platform === 'win32') {
+    const escaped = target.replace(/'/g, "''")
+    execFile('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Start-Process -FilePath '${escaped}'`,
+    ], { windowsHide: true }, () => {})
+    return
+  }
+  execFile(process.platform === 'darwin' ? 'open' : 'xdg-open', [target], { windowsHide: true }, () => {})
+}
+
+/** Open an http(s)/mailto URL with the OS default handler. */
+function openUrlExternal(url) {
+  const escaped = url.replace(/'/g, "''")
+  execFile('powershell.exe', [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `Start-Process -FilePath '${escaped}'`,
+  ], { windowsHide: true }, () => {})
+}
+
+/** Reveal a local path in the OS file manager. */
+function revealLocalFile(target) {
+  if (process.platform === 'win32') {
+    try {
+      if (statSync(target).isDirectory()) {
+        openLocalFile(target)
+        return
+      }
+    } catch {
+      // Fall through to the selection attempt.
+    }
+    execFile('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Start-Process -FilePath 'explorer.exe' -ArgumentList '/select,"${target.replace(/'/g, "''")}"'`,
+    ], { windowsHide: true }, () => {})
+    return
+  }
+  execFile(process.platform === 'darwin' ? 'open' : 'xdg-open', [
+    process.platform === 'darwin' ? '-R' : target,
+  ], { windowsHide: true }, () => {})
+}
+
+/** Show the Windows "Open with" application chooser. */
+function openWithLocalFile(target) {
+  if (process.platform !== 'win32') {
+    openLocalFile(target)
+    return
+  }
+  execFile('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', target], { windowsHide: true }, () => {})
+}
+function fileContentType(path) {
+  const ext = path.toLowerCase().slice(path.lastIndexOf('.') + 1)
+  return ({
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    bmp: 'image/bmp',
+    svg: 'image/svg+xml',
+    pdf: 'application/pdf',
+    txt: 'text/plain; charset=utf-8',
+    md: 'text/plain; charset=utf-8',
+    tsv: 'text/tab-separated-values; charset=utf-8',
+    csv: 'text/csv; charset=utf-8',
+    json: 'application/json; charset=utf-8',
+  })[ext] ?? 'application/octet-stream'
 }
 
 /**
@@ -1039,6 +1155,29 @@ export function apply(ctx) {
     }
   }
 
+  ctx.effect(() => {
+    const activationFile = join(resolveHome(), 'group-chat', 'activation.json')
+    let lastRaw = ''
+    const timer = setInterval(() => {
+      try {
+        if (!existsSync(activationFile)) return
+        const raw = readFileSync(activationFile, 'utf8').trim()
+        if (raw.length === 0 || raw === lastRaw) return
+        lastRaw = raw
+        writeFileSync(activationFile, '', 'utf8')
+        const target = JSON.parse(raw)
+        if (target?.kind === 'session' && typeof target.sessionId === 'string') {
+          broadcast({ type: 'open-target', target })
+        } else if (target?.kind === 'group' && typeof target.groupId === 'string') {
+          broadcast({ type: 'open-target', target })
+        }
+      } catch {
+        // The activation file is best effort.
+      }
+    }, 500)
+    return () => clearInterval(timer)
+  }, 'group-chat: notification activation watcher')
+
   /**
    * Read enabled providers and their advertised models, with a short cache.
    * @returns {Promise<Array<{ id: string, name: string, models: Array<{ id: string, name: string }> }>>} catalog.
@@ -1121,6 +1260,7 @@ export function apply(ctx) {
           `群聊「${group.name}」`,
           last === undefined ? '本轮已结束' : `${last.name}：${last.text.slice(0, 140)}`,
           false,
+          { kind: 'group', groupId: group.id },
         )
       }
     }, 1200)
@@ -1358,7 +1498,7 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.8.6',
+        version: '0.9.7',
         state: publicState(state),
         models: await catalog(),
         defaultRoot: defaultRoot(),
@@ -1379,6 +1519,39 @@ export function apply(ctx) {
       const body = text(payload.body, 300) || '本轮已结束'
       showWindowsNotification(title, body, payload.onlyWhenUnfocused === true)
       return { ok: true }
+    }
+    if (action === 'open-url') {
+      const url = text(payload.url, 4000)
+      if (!/^(https?:|mailto:)/i.test(url)) throw new ApiError(400, '只支持 http(s) 或 mailto 链接。')
+      openUrlExternal(url)
+      return { ok: true }
+    }
+    if (action === 'open-with') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const target = resolveRoomPath(group.workspace.length > 0 ? group.workspace : defaultRoot(), text(payload.path, 2000))
+      if (target === undefined) throw new ApiError(404, '找不到这个文件或目录。')
+      openWithLocalFile(target)
+      return { ok: true, path: target }
+    }
+    if (action === 'reveal-path') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const target = resolveRoomPath(group.workspace.length > 0 ? group.workspace : defaultRoot(), text(payload.path, 2000))
+      if (target === undefined) throw new ApiError(404, '找不到这个文件或目录。')
+      revealLocalFile(target)
+      return { ok: true, path: target }
+    }
+    if (action === 'resolve-path') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const target = resolveRoomPath(group.workspace.length > 0 ? group.workspace : defaultRoot(), text(payload.path, 2000))
+      if (target === undefined) throw new ApiError(404, '找不到这个文件或目录。')
+      return { ok: true, path: target }
+    }
+    if (action === 'open-path') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const target = resolveRoomPath(group.workspace.length > 0 ? group.workspace : defaultRoot(), text(payload.path, 2000))
+      if (target === undefined) throw new ApiError(404, '找不到这个文件或目录。')
+      openLocalFile(target)
+      return { ok: true, path: target }
     }
     if (action === 'read') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1610,6 +1783,44 @@ export function apply(ctx) {
     },
   })
   ctx.effect(() => removeRoute, 'group-chat: HTTP route')
+  const removeFileRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: FILE_PATH,
+    handler: (req, res) => {
+      if (req.method !== 'GET') {
+        respond(res, 405, { ok: false, error: '只接受 GET 请求。' })
+        return
+      }
+      const rejection = requestRejection(req, false)
+      if (rejection !== undefined) {
+        respond(res, rejection.status, { ok: false, error: rejection.message })
+        return
+      }
+      try {
+        const url = new URL(req.url ?? FILE_PATH, 'http://localhost')
+        const group = state.groups.find(candidate => candidate.id === url.searchParams.get('groupId'))
+        if (group === undefined) throw new ApiError(404, '群聊不存在。')
+        const target = resolveRoomPath(group.workspace.length > 0 ? group.workspace : defaultRoot(), url.searchParams.get('path'))
+        if (target === undefined) throw new ApiError(404, '找不到这个文件。')
+        const info = statSync(target)
+        if (!info.isFile()) throw new ApiError(400, '目标不是文件。')
+        if (info.size > 30 * 1024 * 1024) throw new ApiError(413, '文件太大，无法直接预览。')
+        const contentType = fileContentType(target)
+        if (contentType === 'application/octet-stream') throw new ApiError(415, '这个文件类型不支持直接预览。')
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': info.size,
+          'cache-control': 'private, max-age=30',
+          'x-content-type-options': 'nosniff',
+        })
+        res.end(readFileSync(target))
+      } catch (error) {
+        const status = error instanceof ApiError ? error.status : 500
+        respond(res, status, { ok: false, error: error instanceof ApiError ? error.message : '无法读取文件。' })
+      }
+    },
+  })
+  ctx.effect(() => removeFileRoute, 'group-chat: file preview route')
   const removeEvents = ctx.webServer.register({
     kind: 'exact',
     path: EVENTS_PATH,
@@ -1703,6 +1914,7 @@ export function apply(ctx) {
           'DSH · 会话完成',
           lastSessionText.get(sessionId)?.slice(0, 200) || '会话已完成',
           true,
+          { kind: 'session', sessionId },
         )
       }
       lastSessionText.delete(sessionId)
@@ -1723,7 +1935,7 @@ export function apply(ctx) {
         } catch {
           // Keep the generic prompt when the arguments are not valid JSON yet.
         }
-        showWindowsNotification('DSH · 需要你的选择', prompt.slice(0, 200), true)
+        showWindowsNotification('DSH · 需要你的选择', prompt.slice(0, 200), true, { kind: 'session', sessionId })
       }
     }
     if (!agentPending.has(sessionId)) return
@@ -1757,10 +1969,12 @@ export function apply(ctx) {
         questionNotified.add(key)
         if (questionNotified.size > 200) questionNotified.clear()
       }
+      const questionSessionId = String(request?.sessionId ?? request?.session?.id ?? '')
       showWindowsNotification(
         'DSH · 需要你的选择',
         String(question.header ?? question.question ?? 'Agent 正在等待你的回答').slice(0, 200),
         true,
+        questionSessionId.length > 0 ? { kind: 'session', sessionId: questionSessionId } : undefined,
       )
     }
     return typeof next === 'function' ? next() : undefined

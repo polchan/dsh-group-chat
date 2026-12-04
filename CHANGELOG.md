@@ -2,6 +2,50 @@
 
 All notable changes to this project are documented here.
 
+## v0.9.7
+
+- Run Explorer selection through `Start-Process -ArgumentList '/select,"<path>"'` so paths with spaces select correctly.
+
+## v0.9.6
+
+- Fix the default-open action: PowerShell `Start-Process` uses `-FilePath`, not `-LiteralPath`.
+- Open directories directly and select files in Explorer for “Show in Explorer”.
+
+## v0.9.5
+
+- Make context-menu labels explicit and force readable menu colors.
+- Keep Chinese fallbacks for locale lookup failures.
+
+## v0.9.4
+
+- Add a right-click context menu for images and file links.
+- Menu actions: open, open with another app, reveal in Explorer, copy absolute path.
+- Open external links through a Host `open-url` action instead of relying on renderer popups.
+- Add `open-url`, `open-with`, `reveal-path` and `resolve-path` Host actions.
+
+## v0.9.3
+
+- Open external links through the DSH right-sidebar browser tab when available, with `window.open` fallback.
+
+## v0.9.2
+
+- Clicking an inline image opens a full-screen lightbox.
+- External Markdown links open through an explicit `window.open` handler instead of relying on native anchor navigation.
+- Keep the OS-default open path for local files.
+
+## v0.9.1
+
+- Render Markdown links and images in group messages.
+- Add an authenticated file-preview route for inline images and PDFs.
+- Add an `open-path` action so links open local files with the OS default app.
+- Resolve relative paths against the room workspace and ignore `#L…` line anchors when locating a file.
+
+## v0.9.0
+
+- Toast activation now records a click target and opens the finished DSH session.
+- Group notification clicks open the corresponding group room.
+- Keep the toast process alive long enough to receive Windows activation events.
+
 ## v0.8.6
 
 - Show failures only through the header `⚠ 执行失败 · N` button and its detail dialog.
