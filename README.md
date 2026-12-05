@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.9.7** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.11.0** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -18,7 +18,9 @@
 - **发送队列**：Agent 或普通 Bot 还在生成时，可以继续输入并发送；消息会在当前执行结束后按顺序自动发出。
 - **复制 / 分叉**：每条消息下方都有「复制」和「分叉」。分叉会以该消息为终点复制群历史，创建一个成员配置相同的新群，后续消息清空，Agent 会话重新开始。
 - **顺序讨论与执行记录归属**：全员模式下 Agent 逐个执行，后一个会等前一个的 `turn/end` 后才启动；每个 Agent 的执行记录显示在对应最终消息的卡片下方。
-- **右键文件/图片菜单**：打开、用其他应用打开、在资源管理器中显示、复制绝对路径；外部链接可打开或复制链接。
+- **插件更新**：标题栏版本按钮可设置「仅通知 / 自动更新 / 关闭」；自动更新会下载 GitHub Release、校验 SHA256、安装并提示重启。
+- **停止后编辑消息**：空闲时点用户消息上的 ✎，会删除该消息及其后的回复，并把文本放回输入框。
+- **运行中的消息队列**：运行期间发送的消息进入队列，可编辑、立即执行或删除；停止不会清空队列。
 - **文件/图片链接**：Bot 回复里的 Markdown 链接、`![图片](路径)` 和相对路径可点击；图片在消息内预览，文件用系统默认程序打开。
 - **点击通知跳转**：点击「DSH · 会话完成」Toast 会打开对应会话；点击「群聊」Toast 会打开对应群聊房间。
 - **全局完成/提问通知**：DSH 任意根会话回合结束时，如果 DSH 不在前台，就弹 DSH 原生通知并亮任务栏绿点；Agent 通过 `ask_user_question` 等待选择时也会提示。
@@ -165,6 +167,10 @@ node --check client.js
 - **Message queue**: while an Agent or normal bot is still running, keep typing and sending; queued messages are delivered in order after the current run finishes.
 - **Copy / Fork**: every message has Copy and Fork. Fork copies the room history up to that message into a new room with the same members, clears later messages, and starts fresh Agent sessions.
 - **Sequential discussion and nested logs**: in all mode, each Agent waits for the previous Agent's `turn/end` before starting. Each Agent's execution log is rendered under its own final message card.
+- **Plugin updates**: the header version button offers notify / auto-update / off; auto update downloads the GitHub release, verifies SHA256, installs it and asks for a restart.
+- **Edit after stop**: clicking ✎ on a user message (while idle) removes that message and all later replies, then puts the text back in the composer.
+- **Queued messages while running**: messages sent during a run can be edited, run now, or deleted; stopping keeps the queue.
+
 - **File/image context menu**: open, open with another app, reveal in Explorer, copy absolute path; external links can be opened or copied.
 - **File/image links**: Markdown links, `![image](path)` and relative paths in bot replies are clickable; images preview inline and files open with the OS default app.
 - **Click-to-open notifications**: clicking a `DSH · 会话完成` toast opens that session; clicking a group toast opens the corresponding room.

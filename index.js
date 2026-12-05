@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.9.7).
+ * Host half of the Group chat bundle (v0.11.0).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -7,13 +7,20 @@
  * `ctx.llm`, optionally with workspace-scoped file tools, optional PowerShell,
  * and @-driven follow-up turns between bots.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync,
+  appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+const PLUGIN_VERSION = '0.11.0'
+const UPDATE_REPO = 'polchan/dsh-group-chat'
+const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
 /** Cordis services required before this plugin can answer requests. */
 export const inject = ['llm', 'webServer']
@@ -364,6 +371,54 @@ function stateFile() {
 }
 
 /** Read the persisted state, falling back to an empty document. */
+/**
+ * Load persisted plugin settings.
+ * @returns {{mode: 'notify'|'auto'|'off', latest: string, checkedAt: string, notified: string, pendingRestart: boolean}}
+ */
+function loadSettings() {
+  const file = join(resolveHome(), 'group-chat', 'settings.json')
+  const defaults = { mode: 'notify', latest: '', checkedAt: '', notified: '', pendingRestart: false }
+  if (!existsSync(file)) return defaults
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return {
+      mode: parsed?.mode === 'auto' || parsed?.mode === 'off' ? parsed.mode : 'notify',
+      latest: typeof parsed?.latest === 'string' ? parsed.latest : '',
+      checkedAt: typeof parsed?.checkedAt === 'string' ? parsed.checkedAt : '',
+      notified: typeof parsed?.notified === 'string' ? parsed.notified : '',
+      pendingRestart: parsed?.pendingRestart === true,
+    }
+  } catch {
+    return defaults
+  }
+}
+
+/** Persist plugin settings. */
+function saveSettings(settings) {
+  try {
+    mkdirSync(join(resolveHome(), 'group-chat'), { recursive: true })
+    writeFileSync(join(resolveHome(), 'group-chat', 'settings.json'), JSON.stringify(settings, undefined, 2), 'utf8')
+  } catch {
+    // Settings failures must not break chat.
+  }
+}
+
+/** Compare dotted versions; returns true when `candidate` is newer. */
+function isNewerVersion(candidate, current) {
+  const parse = value => String(value ?? '').replace(/^v/i, '').split('.').map(part => Number.parseInt(part, 10) || 0)
+  const left = parse(candidate)
+  const right = parse(current)
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    if ((left[index] ?? 0) > (right[index] ?? 0)) return true
+    if ((left[index] ?? 0) < (right[index] ?? 0)) return false
+  }
+  return false
+}
+
+/**
+ * Load persisted plugin settings.
+ * @returns {{version: 1, groups: Array<object>}}
+ */
 function loadState() {
   const file = stateFile()
   if (!existsSync(file)) return { version: 1, groups: [] }
@@ -1116,6 +1171,7 @@ function appendReply(group, bot, result, messageId) {
  */
 export function apply(ctx) {
   const state = loadState()
+  const settings = loadSettings()
   const running = new Map()
   const agentPending = new Map()
   const lastSessionText = new Map()
@@ -1177,6 +1233,151 @@ export function apply(ctx) {
     }, 500)
     return () => clearInterval(timer)
   }, 'group-chat: notification activation watcher')
+
+  const pluginDir = dirname(fileURLToPath(import.meta.url))
+  const updateInfo = {
+    current: PLUGIN_VERSION,
+    latest: settings.latest,
+    checkedAt: settings.checkedAt,
+    status: 'idle',
+    error: '',
+    pendingRestart: settings.pendingRestart,
+    auto: settings.mode === 'auto',
+    mode: settings.mode,
+  }
+  let updateChecking = false
+
+  /** Client-facing update snapshot. */
+  function publicUpdate() {
+    return { ...updateInfo, mode: settings.mode }
+  }
+
+  /** Broadcast the current update state. */
+  function broadcastUpdate() {
+    broadcast({ type: 'update', update: publicUpdate() })
+  }
+
+  /** Check the GitHub releases feed and optionally apply an update. */
+  async function checkForUpdate(applyNow = false) {
+    if (updateChecking) return publicUpdate()
+    updateChecking = true
+    updateInfo.status = 'checking'
+    updateInfo.error = ''
+    broadcastUpdate()
+    try {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 15_000)
+      let release
+      try {
+        const response = await fetch(UPDATE_API, {
+          signal: controller.signal,
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-group-chat' },
+        })
+        if (!response.ok) throw new Error(`GitHub ${response.status}`)
+        release = await response.json()
+      } finally {
+        clearTimeout(timeout)
+      }
+      const latest = String(release?.tag_name ?? '').replace(/^v/i, '')
+      if (latest.length === 0) throw new Error('release has no tag')
+      const asset = Array.isArray(release.assets)
+        ? release.assets.find(item => typeof item?.browser_download_url === 'string' && item.browser_download_url.endsWith('.zip'))
+        : undefined
+      settings.latest = latest
+      settings.checkedAt = new Date().toISOString()
+      updateInfo.latest = latest
+      updateInfo.checkedAt = settings.checkedAt
+      updateInfo.status = isNewerVersion(latest, PLUGIN_VERSION) ? 'available' : 'current'
+      saveSettings(settings)
+      if (updateInfo.status === 'available' && settings.notified !== latest) {
+        settings.notified = latest
+        saveSettings(settings)
+        showWindowsNotification('群聊插件有更新', `v${latest} 可用（当前 v${PLUGIN_VERSION}）`, false)
+      }
+      broadcastUpdate()
+      if (updateInfo.status === 'available' && (applyNow || settings.mode === 'auto') && asset !== undefined) {
+        await applyUpdate(asset, latest)
+      }
+    } catch (error) {
+      updateInfo.status = 'error'
+      updateInfo.error = error instanceof Error ? error.message : String(error)
+      broadcastUpdate()
+    } finally {
+      updateChecking = false
+    }
+    return publicUpdate()
+  }
+
+  /** Download, verify and copy a release into the plugin directory. */
+  async function applyUpdate(asset, latest) {
+    updateInfo.status = 'downloading'
+    updateInfo.error = ''
+    broadcastUpdate()
+    const extractRoot = mkdtempSync(join(tmpdir(), 'dsh-group-chat-update-'))
+    const zipPath = join(extractRoot, 'release.zip')
+    try {
+      const response = await fetch(asset.browser_download_url)
+      if (!response.ok) throw new Error(`download ${response.status}`)
+      const buffer = Buffer.from(await response.arrayBuffer())
+      const digest = String(asset.digest ?? '')
+      if (digest.startsWith('sha256:')) {
+        const actual = createHash('sha256').update(buffer).digest('hex')
+        if (actual.toLowerCase() !== digest.slice('sha256:'.length).toLowerCase()) {
+          throw new Error('下载文件校验失败')
+        }
+      }
+      writeFileSync(zipPath, buffer)
+      const escapedZip = zipPath.replace(/'/g, "''")
+      const escapedRoot = extractRoot.replace(/'/g, "''")
+      await execFileAsync('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedRoot}' -Force`,
+      ], { windowsHide: true, timeout: 120_000 })
+      const candidates = [extractRoot, ...readdirSync(extractRoot)
+        .map(name => join(extractRoot, name))
+        .filter(path => {
+          try { return statSync(path).isDirectory() } catch { return false }
+        })]
+      const source = candidates.find(path => existsSync(join(path, 'package.json')))
+      if (source === undefined) throw new Error('更新包缺少 package.json')
+      cpSync(source, pluginDir, {
+        recursive: true,
+        force: true,
+        filter: path => !path.includes(`${sep}node_modules${sep}`) && !path.includes(`${sep}.git${sep}`),
+      })
+      settings.latest = latest
+      settings.pendingRestart = true
+      updateInfo.latest = latest
+      updateInfo.pendingRestart = true
+      updateInfo.status = 'downloaded'
+      saveSettings(settings)
+      showWindowsNotification('群聊插件已自动更新', `v${latest} 已下载安装，重启 DSH 后生效。`, false)
+      broadcastUpdate()
+    } catch (error) {
+      updateInfo.status = 'error'
+      updateInfo.error = error instanceof Error ? error.message : String(error)
+      broadcastUpdate()
+      throw error
+    } finally {
+      try { rmSync(extractRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
+  ctx.effect(() => {
+    const initial = setTimeout(() => {
+      if (settings.mode !== 'off') void checkForUpdate()
+    }, 8_000)
+    const interval = setInterval(() => {
+      if (settings.mode !== 'off') void checkForUpdate()
+    }, 6 * 60 * 60 * 1000)
+    return () => {
+      clearTimeout(initial)
+      clearInterval(interval)
+    }
+  }, 'group-chat: update checker')
+
 
   /**
    * Read enabled providers and their advertised models, with a short cache.
@@ -1487,6 +1688,9 @@ export function apply(ctx) {
     }
   }
 
+  /** Public state plus plugin-update information. */
+  const snapshotState = () => ({ ...publicState(state), update: publicUpdate() })
+
   /**
    * Dispatch one API action.
    * @param {object} payload - parsed request body.
@@ -1498,12 +1702,29 @@ export function apply(ctx) {
     if (action === 'state') {
       return {
         ok: true,
-        version: '0.9.7',
-        state: publicState(state),
+        version: PLUGIN_VERSION,
+        state: snapshotState(),
         models: await catalog(),
         defaultRoot: defaultRoot(),
         clientReady,
       }
+    }
+    if (action === 'set-update-mode') {
+      const mode = payload.mode === 'auto' || payload.mode === 'off' ? payload.mode : 'notify'
+      settings.mode = mode
+      updateInfo.mode = mode
+      updateInfo.auto = mode === 'auto'
+      saveSettings(settings)
+      broadcastUpdate()
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
+    }
+    if (action === 'check-update') {
+      const update = await checkForUpdate(false)
+      return { ok: true, state: snapshotState(), update, models: knownCatalog() }
+    }
+    if (action === 'apply-update') {
+      const update = await checkForUpdate(true)
+      return { ok: true, state: snapshotState(), update, models: knownCatalog() }
     }
     if (action === 'client-ready') {
       const userAgent = text(payload.userAgent, 300)
@@ -1553,19 +1774,32 @@ export function apply(ctx) {
       openLocalFile(target)
       return { ok: true, path: target }
     }
+    if (action === 'truncate') {
+      const group = requireGroup(text(payload.groupId, 80))
+      if (running.has(group.id)) throw new ApiError(409, '请先停止当前回复再编辑消息。')
+      const messageId = text(payload.messageId, 100)
+      const index = group.messages.findIndex(message => message.id === messageId)
+      if (index < 0 || group.messages[index].role !== 'user') {
+        throw new ApiError(404, '找不到这条用户消息。')
+      }
+      group.messages = group.messages.slice(0, index)
+      group.updatedAt = new Date().toISOString()
+      persist()
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
+    }
     if (action === 'read') {
       const group = requireGroup(text(payload.groupId, 80))
       if (group.unread === true) {
         group.unread = false
         persist()
       }
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'create') {
       const group = cleanGroupInput(payload.group, undefined)
       state.groups.push(group)
       persist()
-      return { ok: true, state: publicState(state), groupId: group.id, models: knownCatalog() }
+      return { ok: true, state: snapshotState(), groupId: group.id, models: knownCatalog() }
     }
     if (action === 'update') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1575,7 +1809,7 @@ export function apply(ctx) {
       const index = state.groups.findIndex(candidate => candidate.id === group.id)
       state.groups[index] = updated
       persist()
-      return { ok: true, state: publicState(state), groupId: updated.id, models: knownCatalog() }
+      return { ok: true, state: snapshotState(), groupId: updated.id, models: knownCatalog() }
     }
     if (action === 'fork-group') {
       const source = requireGroup(text(payload.groupId, 80))
@@ -1618,14 +1852,14 @@ export function apply(ctx) {
       }
       state.groups.push(group)
       persist()
-      return { ok: true, state: publicState(state), groupId: group.id, models: knownCatalog() }
+      return { ok: true, state: snapshotState(), groupId: group.id, models: knownCatalog() }
     }
     if (action === 'delete') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能删除。')
       state.groups = state.groups.filter(candidate => candidate.id !== group.id)
       persist()
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'clear') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1633,7 +1867,7 @@ export function apply(ctx) {
       group.messages = []
       group.updatedAt = new Date().toISOString()
       persist()
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'stop') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1641,7 +1875,7 @@ export function apply(ctx) {
       for (const [sessionId, pending] of [...agentPending]) {
         if (pending.groupId === group.id) finishAgentTurn(sessionId, 'error')
       }
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'bind-agent-session') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1652,7 +1886,7 @@ export function apply(ctx) {
       member.isAgent = true
       member.sessionId = sessionId
       persist()
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'agent-start') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -1701,7 +1935,7 @@ export function apply(ctx) {
         ? payload.mentions.map(value => text(value, 80)).filter(Boolean)
         : []
       await answer(group, messageText, mentionIds, signal)
-      return { ok: true, state: publicState(state), models: knownCatalog() }
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     throw new ApiError(400, `未知操作：${action || '(空)'}`)
   }

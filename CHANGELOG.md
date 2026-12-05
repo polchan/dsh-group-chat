@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## v0.11.0
+
+- Add GitHub release checks with configurable notify / auto-update / off modes.
+- Auto update downloads the release zip, verifies the published SHA256 digest, extracts and copies it into the plugin directory.
+- Show update status and pending-restart state in a header dialog.
+- Add queued-message edit/run-now/delete and post-stop user-message editing.
+
+## v0.10.0
+
+- Add edit action on user messages: truncate that message and all later replies, then restore its text to the composer.
+- Show queued messages as rows with edit, run-now and delete actions.
+- Keep the queue when stopping; “run now” stops the current run and promotes that queued message.
+- Add a Host `truncate` action guarded against a running room.
+
 ## v0.9.7
 
 - Run Explorer selection through `Start-Process -ArgumentList '/select,"<path>"'` so paths with spaces select correctly.

@@ -122,6 +122,23 @@ window.__ModuleLoader__.load({
       openWith: '用其他应用打开…',
       revealFile: '在资源管理器中显示',
       copyPath: '复制绝对路径',
+      edit: '编辑',
+      runNow: '立即执行',
+      editMessage: '编辑这条消息',
+      editMessageConfirm: '编辑会删除这条消息及其后的所有回复，然后把它放回输入框。继续？',
+      stopBeforeEdit: '请先停止当前回复再编辑消息。',
+      updateTitle: '插件更新',
+      currentVersion: '当前版本',
+      latestVersion: '最新版本',
+      updateNotify: '仅推送更新消息',
+      updateNotifyHint: '发现新版本时发 Windows 通知并在面板提示，不自动安装。',
+      updateAuto: '自动更新',
+      updateAutoHint: '发现新版本后自动下载、校验并安装，重启 DSH 生效。',
+      updateOff: '关闭检查',
+      updateOffHint: '不自动检查 GitHub 更新。',
+      checkUpdate: '立即检查',
+      installUpdate: '下载并安装',
+      updatePendingRestart: '新版本已安装，重启 DSH 后生效。',
     }
 
     const en = {
@@ -237,6 +254,23 @@ window.__ModuleLoader__.load({
       openWith: 'Open with…',
       revealFile: 'Show in Explorer',
       copyPath: 'Copy absolute path',
+      edit: 'Edit',
+      runNow: 'Run now',
+      editMessage: 'Edit this message',
+      editMessageConfirm: 'Editing removes this message and every reply after it, then puts it back in the composer. Continue?',
+      stopBeforeEdit: 'Stop the current reply before editing a message.',
+      updateTitle: 'Plugin update',
+      currentVersion: 'Current',
+      latestVersion: 'Latest',
+      updateNotify: 'Notify me',
+      updateNotifyHint: 'Show a Windows notification and panel badge when a release is available; do not install automatically.',
+      updateAuto: 'Auto update',
+      updateAutoHint: 'Download, verify and install a new release automatically; restart DSH to apply.',
+      updateOff: 'Off',
+      updateOffHint: 'Do not check GitHub automatically.',
+      checkUpdate: 'Check now',
+      installUpdate: 'Download and install',
+      updatePendingRestart: 'A new version is installed; restart DSH to apply it.',
     }
 
     const MODES = ['lead', 'all', 'mention']
@@ -1042,8 +1076,15 @@ window.__ModuleLoader__.load({
     }
 
     /** Copy/fork controls shown under every message. */
-    function MessageActions({ t, message, copied, forking, onCopy, onFork }) {
+    function MessageActions({ t, message, copied, forking, onCopy, onFork, onEdit }) {
       return h('div', { className: 'gc-msg-actions' },
+        typeof onEdit === 'function' ? h('button', {
+          type: 'button',
+          className: 'gc-msg-action',
+          title: t('editMessage'),
+          'aria-label': t('editMessage'),
+          onClick: () => onEdit(message),
+        }, h('span', { 'aria-hidden': true }, '✎')) : undefined,
         h('button', {
           type: 'button',
           className: 'gc-msg-action',
@@ -1165,7 +1206,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, copied, forking, agentLog, agentLogCopied, agentLogForking, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
+    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, onEdit, copied, forking, agentLog, agentLogCopied, agentLogForking, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
       if (message.agentLog === true || message.role === 'log') {
         return h(LogCard, { t, message, onReview, onCopy, onFork, copied, forking })
       }
@@ -1245,7 +1286,7 @@ window.__ModuleLoader__.load({
               forking: agentLogForking === true,
             }),
           ),
-          h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
+          h(MessageActions, { t, message, copied, forking, onCopy, onFork, onEdit: mine ? onEdit : undefined }),
         ),
       )
     }
@@ -1273,12 +1314,14 @@ window.__ModuleLoader__.load({
       const [failedOpen, setFailedOpen] = useState(false)
       const [previewImage, setPreviewImage] = useState(undefined)
       const [fileMenu, setFileMenu] = useState(undefined)
+      const [updateOpen, setUpdateOpen] = useState(false)
       const scrollRef = useRef(null)
       const inputRef = useRef(null)
       const stopRequested = useRef(false)
       const agentWaiters = useRef(new Map())
 
       const models = data?.models ?? []
+      const update = data?.state?.update
       const groups = data?.state?.groups ?? []
       const group = groups.find(candidate => candidate.id === selectedId)
       const isFailedLog = message => (message.agentLog === true || message.role === 'log')
@@ -1388,6 +1431,12 @@ window.__ModuleLoader__.load({
         const onChat = event => {
           try {
             const payload = JSON.parse(event.data)
+            if (payload.type === 'update' && payload.update !== undefined) {
+              setData(current => current === undefined ? current : {
+                ...current,
+                state: { ...current.state, update: payload.update },
+              })
+            }
             if (payload.type === 'agent-end' && payload.memberId !== undefined) {
               const waiter = agentWaiters.current.get(payload.memberId)
               if (waiter !== undefined) {
@@ -1471,10 +1520,58 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /** Re-open a user message for editing, removing its replies. */
+      const editUserMessage = async message => {
+        if (group === undefined || message.role !== 'user') return
+        if (sending || agentPending.length > 0) {
+          setError(t('stopBeforeEdit'))
+          return
+        }
+        if (!window.confirm(t('editMessageConfirm'))) return
+        try {
+          const payload = await api({ action: 'truncate', groupId: group.id, messageId: message.id })
+          if (payload?.state !== undefined) setData(payload)
+          setDraft(message.text ?? '')
+          inputRef.current?.focus()
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
       /** Open one local file or directory from a message link. */
       const openPath = (groupId, path) => {
         void api({ action: 'open-path', groupId, path })
           .catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))
+      }
+
+      /** Persist the plugin update mode. */
+      const saveUpdateMode = async mode => {
+        try {
+          const payload = await api({ action: 'set-update-mode', mode })
+          setData(payload)
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      /** Check GitHub for a newer release. */
+      const checkUpdate = async () => {
+        try {
+          const payload = await api({ action: 'check-update' })
+          setData(payload)
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      /** Download and install the latest release. */
+      const installUpdate = async () => {
+        try {
+          const payload = await api({ action: 'apply-update' })
+          setData(payload)
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
       }
 
       /** Clear one room's unread marker when the user opens it. */
@@ -1687,6 +1784,25 @@ window.__ModuleLoader__.load({
         void deliver(target, next.text, next.mentions, false)
       }, [sending, agentPending.length, queued, data])
 
+      const removeQueued = index => {
+        setQueued(current => current.filter((_item, at) => at !== index))
+      }
+
+      const editQueued = index => {
+        const item = queued[index]
+        if (item === undefined) return
+        setDraft(item.text)
+        removeQueued(index)
+        inputRef.current?.focus()
+      }
+
+      const runQueuedNow = index => {
+        const item = queued[index]
+        if (item === undefined) return
+        setQueued(current => [item, ...current.filter((_item, at) => at !== index)])
+        if (sending || agentPending.length > 0) void stop()
+      }
+
       /** Copy one message (including a live Agent stream) to the clipboard. */
       const copyMessage = async message => {
         const content = `${message.text ?? ''}${(message.stream ?? '').length > 0 ? `\n${message.stream}` : ''}`
@@ -1729,7 +1845,6 @@ window.__ModuleLoader__.load({
           setSendingGroupId(undefined)
           setTypingNames([])
           setAgentPending([])
-          setQueued([])
         }
       }
 
@@ -1984,6 +2099,12 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { className: 'gc-head-actions' },
+                  h('button', {
+                    type: 'button',
+                    className: update?.status === 'available' ? 'gc-version-chip gc-version-new' : 'gc-version-chip',
+                    title: t('updateTitle'),
+                    onClick: () => setUpdateOpen(true),
+                  }, `v${update?.current ?? '0.11.0'}`),
                   failedLogs.length > 0 ? h('button', {
                     type: 'button',
                     className: 'gc-fail-chip',
@@ -2017,6 +2138,7 @@ window.__ModuleLoader__.load({
                     return h(MessageRow, {
                       key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
                       onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
+                      onEdit: message.role === 'user' ? editUserMessage : undefined,
                       agentLog: visibleLog,
                       agentLogCopied: visibleLog !== undefined && copiedId === visibleLog.id,
                       agentLogForking: visibleLog !== undefined && forkingId === visibleLog.id,
@@ -2065,8 +2187,17 @@ window.__ModuleLoader__.load({
                   )),
                 ) : undefined,
                 h('div', { className: 'gc-composer' },
-                  queued.length > 0 ? h('div', { className: 'gc-queued' },
-                    t('queued').replace('{n}', String(queued.length))) : undefined,
+                  queued.length > 0 ? h('div', { className: 'gc-queue' },
+                    queued.map((item, index) => item.groupId !== group.id ? undefined : h('div', {
+                      key: `${item.groupId}-${index}-${item.text.slice(0, 12)}`,
+                      className: 'gc-queue-row',
+                    },
+                      h('span', { className: 'gc-queue-text', title: item.text }, item.text),
+                      h('button', { type: 'button', className: 'gc-queue-action', onClick: () => editQueued(index) }, t('edit')),
+                      h('button', { type: 'button', className: 'gc-queue-action', onClick: () => runQueuedNow(index) }, t('runNow')),
+                      h('button', { type: 'button', className: 'gc-queue-action gc-queue-delete', onClick: () => removeQueued(index) }, t('delete')),
+                    )),
+                  ) : undefined,
                   h('textarea', {
                     ref: inputRef,
                     className: 'gc-composer-input',
@@ -2100,6 +2231,35 @@ window.__ModuleLoader__.load({
               ),
             ),
         ),
+        updateOpen ? h(Modal, {
+          t,
+          title: t('updateTitle'),
+          onClose: () => setUpdateOpen(false),
+        }, h('div', { className: 'gc-update-body' },
+          h('p', { className: 'gc-update-version' },
+            `${t('currentVersion')} v${update?.current ?? '0.11.0'}${update?.latest ? ` · ${t('latestVersion')} v${update.latest}` : ''}`),
+          update?.pendingRestart === true ? h('p', { className: 'gc-update-note' }, t('updatePendingRestart')) : undefined,
+          update?.status === 'error' ? h('p', { className: 'gc-form-error' }, update.error) : undefined,
+          h('label', { className: 'gc-update-option' },
+            h('input', { type: 'radio', name: 'gc-update-mode', checked: (update?.mode ?? 'notify') === 'notify', onChange: () => { void saveUpdateMode('notify') } }),
+            h('span', {}, h('strong', {}, t('updateNotify')), h('small', {}, t('updateNotifyHint'))),
+          ),
+          h('label', { className: 'gc-update-option' },
+            h('input', { type: 'radio', name: 'gc-update-mode', checked: update?.mode === 'auto', onChange: () => { void saveUpdateMode('auto') } }),
+            h('span', {}, h('strong', {}, t('updateAuto')), h('small', {}, t('updateAutoHint'))),
+          ),
+          h('label', { className: 'gc-update-option' },
+            h('input', { type: 'radio', name: 'gc-update-mode', checked: update?.mode === 'off', onChange: () => { void saveUpdateMode('off') } }),
+            h('span', {}, h('strong', {}, t('updateOff')), h('small', {}, t('updateOffHint'))),
+          ),
+          h('div', { className: 'gc-update-actions' },
+            h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void checkUpdate() } }, t('checkUpdate')),
+            update?.status === 'available'
+              ? h('button', { type: 'button', className: 'gc-btn gc-btn-primary', onClick: () => { void installUpdate() } }, t('installUpdate'))
+              : undefined,
+            h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => setUpdateOpen(false) }, t('close')),
+          ),
+        )) : undefined,
         failedOpen ? h(Modal, {
           t,
           title: `${t('failedLogs')} · ${failedLogs.length}`,
@@ -2220,6 +2380,16 @@ window.__ModuleLoader__.load({
       .gc-head-people { display: flex; gap: 2px; margin-left: 4px; }
       .gc-head-people .gc-avatar { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff); }
       .gc-head-actions { display: flex; gap: 4px; flex: none; align-items: center; }
+      .gc-version-chip { padding: 4px 7px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-tertiary, #8a8f98); font: inherit; font-size: 10px; cursor: pointer; }
+      .gc-version-new { border-color: #f59e0b; color: #b45309; background: #fffbeb; }
+      .gc-update-body { display: flex; flex-direction: column; gap: 10px; }
+      .gc-update-version { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #5b6068); }
+      .gc-update-note { margin: 0; padding: 7px 9px; border-radius: 7px; background: #fffbeb; color: #b45309; font-size: 11px; }
+      .gc-update-option { display: flex; gap: 9px; padding: 9px 10px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 8px; cursor: pointer; }
+      .gc-update-option span { display: flex; flex-direction: column; gap: 2px; }
+      .gc-update-option strong { font-size: 12px; }
+      .gc-update-option small { color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; line-height: 1.5; }
+      .gc-update-actions { display: flex; gap: 8px; justify-content: flex-end; padding-top: 4px; }
       .gc-fail-chip { display: inline-flex; align-items: center; gap: 3px; padding: 4px 8px; border: 1px solid #fecaca; border-radius: 999px; background: #fef2f2; color: #b91c1c; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; white-space: nowrap; }
       .gc-fail-chip:hover { background: #fee2e2; }
       .gc-failed-modal-body { max-height: 60vh; padding: 0; }
@@ -2263,7 +2433,12 @@ window.__ModuleLoader__.load({
       .gc-suggestion { padding: 4px 9px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-secondary, #5b6068); font: inherit; font-size: 11px; cursor: pointer; }
       .gc-suggestion:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-composer-wrap { position: relative; padding: 10px 18px 16px; }
-      .gc-queued { margin: 0 0 5px; padding: 4px 8px; border-radius: 6px; background: color-mix(in srgb, #f59e0b 12%, transparent); color: #b45309; font-size: 11px; }
+      .gc-queue { display: flex; flex-direction: column; gap: 4px; margin: 0 0 6px; }
+      .gc-queue-row { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid color-mix(in srgb, #f59e0b 30%, transparent); border-radius: 7px; background: color-mix(in srgb, #f59e0b 10%, transparent); font-size: 11px; }
+      .gc-queue-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #8a5a12; }
+      .gc-queue-action { flex: none; padding: 2px 5px; border: 0; border-radius: 4px; background: transparent; color: #2563eb; font: inherit; font-size: 10px; cursor: pointer; }
+      .gc-queue-action:hover { background: rgba(37, 99, 235, .1); }
+      .gc-queue-delete { color: #b91c1c; }
       .gc-errors { border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); background: #fffaf3; max-height: 280px; display: flex; flex-direction: column; flex: none; }
       .gc-errors-head { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 7px 18px; border: 0; background: transparent; color: #b45309; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
       .gc-errors-toggle { color: #b45309; }
@@ -2442,7 +2617,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.9.7' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.11.0' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
