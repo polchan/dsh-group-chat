@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.12.10).
+ * Host half of the Group chat bundle (v0.13.1).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.12.10'
+const PLUGIN_VERSION = '0.13.1'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
@@ -497,8 +497,41 @@ function normalizeMember(raw, index) {
   }
 }
 
-/** Normalize one uploaded attachment reference. */
-function normalizeAttachment(raw) {
+/**
+ * Classify a provider/model failure so the UI can explain it.
+ * @param {string} raw - provider error text.
+ * @returns {{title: string, hint: string, raw: string}}
+ */
+function diagnoseModelFailure(raw) {
+  const message = String(raw ?? '')
+  const lower = message.toLowerCase()
+  const result = (title, hint) => ({ title, hint, raw: message })
+  if (/model_not_found|no available channel|model.*not found|unknown model/.test(lower)) {
+    return result('模型通道不可用', '当前 provider 没有可用通道提供这个模型；请换模型/provider，或稍后重试。')
+  }
+  if (/upstream_error|站点出错|bad gateway|502|503|504/.test(lower)) {
+    return result('上游站点错误', '上游 provider 暂时失败；重试或换 provider；持续出现请联系上游并提供请求 ID。')
+  }
+  if (/invalid api key|unauthorized|authentication|401|permission denied|forbidden|403/.test(lower)) {
+    return result('认证失败', 'API key、账号权限或 provider 配置无效；请在 DSH 设置里重新检查凭据。')
+  }
+  if (/rate.?limit|too many requests|429|quota|额度|余额/.test(lower)) {
+    return result('限流或额度不足', '请求被限流或额度用完；降低频率、等待后重试或更换 provider。')
+  }
+  if (/context length|too many tokens|maximum context|上下文|token limit/.test(lower)) {
+    return result('上下文超出模型限制', '消息或历史太长；缩短输入、减少执行记录，或换更大上下文的模型。')
+  }
+  if (/timeout|timed out|超时/.test(lower)) {
+    return result('模型请求超时', 'provider 在超时时间内没有响应；重试或换通道。')
+  }
+  if (/econnrefused|enotfound|econnreset|network|连接|fetch failed/.test(lower)) {
+    return result('网络连接失败', '无法连接 provider；检查网络、代理和 baseURL。')
+  }
+  if (/aborted|已停止/.test(lower)) return result('请求已中止', '这次请求被停止；需要继续时重新发送。')
+  return result('模型调用失败', '查看下方原始错误；重试或更换 provider/model。')
+}
+
+/** Normalize one uploaded attachment reference. */function normalizeAttachment(raw) {
   if (raw === null || typeof raw !== 'object') return undefined
   const path = text(raw.path, 2000)
   const name = text(raw.name, 200)
@@ -1027,6 +1060,48 @@ function systemPrompt(group, bot, fallbackRoot) {
     lines.push('如果想请另一位群成员补充或接手，可以在回复里用 @对方名字 点名；系统会把消息接给对方继续讨论。')
   }
   return lines.filter(line => line.length > 0).join('\n')
+}
+
+/** Run a minimal health-check generation for one provider/model route. */
+async function testModelRoute(ctx, provider, model) {
+  const started = Date.now()
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20_000)
+  let sample = ''
+  let failure = ''
+  try {
+    const chunks = ctx.llm.stream({
+      provider,
+      model,
+      system: 'You are a connectivity health check. Reply with exactly OK.',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply OK.' }] }],
+      maxTokens: 8,
+      signal: controller.signal,
+    })
+    for await (const chunk of chunks) {
+      if (chunk.type === 'text-delta') sample += chunk.text
+      if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
+        failure = chunk.reason.failure?.message ?? '模型调用失败'
+      }
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error)
+  } finally {
+    clearTimeout(timer)
+  }
+  const diagnosis = diagnoseModelFailure(failure)
+  return {
+    ok: failure.length === 0,
+    provider,
+    model,
+    latencyMs: Date.now() - started,
+    sample: sample.slice(0, 80),
+    ...failure.length > 0 ? {
+      error: failure,
+      title: /aborted/i.test(failure) ? '测试超时' : diagnosis.title,
+      hint: /aborted/i.test(failure) ? '20 秒内没有响应；检查 provider、网络或换模型。' : diagnosis.hint,
+    } : {},
+  }
 }
 
 /**
@@ -1559,7 +1634,7 @@ export function apply(ctx) {
   }
 
   /** Finish one Agent turn and release its typing indicator. */
-  function finishAgentTurn(sessionId, note) {
+  function finishAgentTurn(sessionId, note, detail = '') {
     const pending = agentPending.get(sessionId)
     if (pending === undefined) return
     const owner = agentOwner(sessionId)
@@ -1569,6 +1644,7 @@ export function apply(ctx) {
       if (message !== undefined) {
         message.status = note === 'error' ? 'error' : 'done'
         message.stream = ''
+        if (detail.length > 0) message.errorDetail = detail.slice(0, 1000)
         message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note === 'error' ? '⚠ 执行中断或失败' : '✓ 执行完成'}`.slice(-12_000)
         owner.group.updatedAt = new Date().toISOString()
         persist()
@@ -1757,6 +1833,12 @@ export function apply(ctx) {
         clientReady,
       }
     }
+    if (action === 'test-route') {
+      const provider = text(payload.provider, 80)
+      const model = text(payload.model, 120)
+      if (provider.length === 0 || model.length === 0) throw new ApiError(400, '请选择 provider 和模型。')
+      return { ok: true, result: await testModelRoute(ctx, provider, model) }
+    }
     if (action === 'set-update-mode') {
       const mode = payload.mode === 'auto' || payload.mode === 'off' ? payload.mode : 'notify'
       settings.mode = mode
@@ -1921,7 +2003,7 @@ export function apply(ctx) {
       const group = requireGroup(text(payload.groupId, 80))
       running.get(group.id)?.abort()
       for (const [sessionId, pending] of [...agentPending]) {
-        if (pending.groupId === group.id) finishAgentTurn(sessionId, 'error')
+        if (pending.groupId === group.id) finishAgentTurn(sessionId, 'error', '已停止')
       }
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
@@ -1971,7 +2053,7 @@ export function apply(ctx) {
     }
     if (action === 'agent-end') {
       const sessionId = text(payload.sessionId, 100)
-      finishAgentTurn(sessionId, 'error')
+      finishAgentTurn(sessionId, 'error', text(payload.detail, 1000))
       agentPending.delete(sessionId)
       return { ok: true }
     }
@@ -2295,7 +2377,8 @@ export function apply(ctx) {
     } else if (event.type === 'turn/end') {
       finishAgentTurn(sessionId, event.data?.reason?.kind === 'error'
         || event.data?.reason?.kind === 'aborted'
-        || event.data?.reason?.kind === 'blocked' ? 'error' : 'done')
+        || event.data?.reason?.kind === 'blocked' ? 'error' : 'done',
+      String(event.data?.reason?.error?.message ?? event.data?.reason?.error ?? ''))
     }
   }), 'group-chat: agent session events')
   ctx.effect(() => ctx.on('user-questions/request', (request, next) => {

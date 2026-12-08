@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here.
 
+## v0.13.1
+
+- Fix the route-test helper being scoped inside the panel while the sidebar slot injection referenced it, which broke the group-chat entry.
+
+## v0.13.0
+
+- Add a per-member “Test route” action in the group settings, backed by a minimal provider/model request.
+- Show availability, latency, or a classified failure with a hint.
+- Store Agent turn error details and classify model failures in error dialogs and execution logs.
+
 ## v0.12.10
 
 - Add ssh quoting/EOF guidance to normal-bot system prompts and Agent prompts.

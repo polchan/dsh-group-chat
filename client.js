@@ -10,6 +10,34 @@ window.__ModuleLoader__.load({
 const MAX_USER_MESSAGE = 200_000
     const API = '/group-chat/api'
 
+    /** Classify provider/model failures for the UI. */
+    function classifyFailure(raw) {
+      const message = String(raw ?? '')
+      const lower = message.toLowerCase()
+      const result = (title, hint) => ({ title, hint })
+      if (/model_not_found|no available channel|model.*not found|unknown model/.test(lower)) {
+        return result('模型通道不可用', '当前 provider 没有可用通道提供这个模型；请换模型/provider，或稍后重试。')
+      }
+      if (/upstream_error|站点出错|bad gateway|502|503|504/.test(lower)) {
+        return result('上游站点错误', '上游 provider 暂时失败；重试或换 provider；持续出现请联系上游并提供请求 ID。')
+      }
+      if (/invalid api key|unauthorized|authentication|401|permission denied|forbidden|403/.test(lower)) {
+        return result('认证失败', 'API key、账号权限或 provider 配置无效；请在 DSH 设置里检查凭据。')
+      }
+      if (/rate.?limit|too many requests|429|quota|额度|余额/.test(lower)) {
+        return result('限流或额度不足', '请求被限流或额度用完；降低频率、等待后重试或更换 provider。')
+      }
+      if (/context length|too many tokens|maximum context|上下文|token limit/.test(lower)) {
+        return result('上下文超出模型限制', '消息或历史太长；缩短输入或换更大上下文的模型。')
+      }
+      if (/timeout|timed out|超时/.test(lower)) return result('模型请求超时', 'provider 没有在超时时间内响应；重试或换通道。')
+      if (/econnrefused|enotfound|econnreset|network|连接|fetch failed/.test(lower)) {
+        return result('网络连接失败', '无法连接 provider；检查网络、代理和 baseURL。')
+      }
+      if (/aborted|已停止/.test(lower)) return result('请求已中止', '这次请求被停止；需要继续时重新发送。')
+      return result('模型调用失败', '查看下方原始错误；重试或更换 provider/model。')
+    }
+
     const zh = {
       panel: '群聊',
       title: '多模型群聊',
@@ -113,6 +141,11 @@ const MAX_USER_MESSAGE = 200_000
       agentBadge: 'Agent',
       resetSession: '重置会话',
       resetSessionHint: '清空这个 Agent 绑定的 DSH 会话；下一次发言会新建会话。',
+      testRoute: '测试通道',
+      testingRoute: '测试中…',
+      testRouteHint: '发一次最小模型请求，检测 provider/model 是否可用。',
+      routeAvailable: '通道可用',
+      routeMissing: '未选择完整的 provider 和模型',
       agentRunning: 'Agent 正在执行',
       agentError: 'Agent 启动失败',
       review: '请群友检查',
@@ -251,6 +284,11 @@ const MAX_USER_MESSAGE = 200_000
       agentBadge: 'Agent',
       resetSession: 'Reset session',
       resetSessionHint: 'Clear the DSH session bound to this Agent; the next turn creates a fresh one.',
+      testRoute: 'Test route',
+      testingRoute: 'Testing…',
+      testRouteHint: 'Send one minimal model request to check whether this provider/model works.',
+      routeAvailable: 'Route available',
+      routeMissing: 'Provider and model are not both selected',
       agentRunning: 'Agent is running',
       agentError: 'Agent failed to start',
       review: 'Ask the room to review',
@@ -305,6 +343,12 @@ const MAX_USER_MESSAGE = 200_000
         throw new Error(payload?.error || `请求失败（HTTP ${response.status}）`)
       }
       return payload
+    }
+
+    /** Test one provider/model route from the settings page. */
+    async function testRoute(provider, model) {
+      const payload = await api({ action: 'test-route', provider, model })
+      return payload.result
     }
 
     /** Paint a dot directly on the sidebar entry; the slot may be memoized by the host. */
@@ -661,7 +705,7 @@ const MAX_USER_MESSAGE = 200_000
     }
 
     /** One member editor row. */
-    function MemberRow({ t, member, models, canRemove, onChange, onRemove, onLead }) {
+    function MemberRow({ t, member, models, canRemove, onChange, onRemove, onLead, onTest, testing = false, testResult }) {
       const routeValue = `${member.provider}::${member.model}`
       const available = (models ?? []).some(provider => provider.id === member.provider
         && (provider.models ?? []).some(model => model.id === member.model))
@@ -709,6 +753,13 @@ const MAX_USER_MESSAGE = 200_000
             ),
           ),
           h('div', { className: 'gc-member-actions' },
+            h('button', {
+              type: 'button',
+              className: testResult?.ok === true ? 'gc-chip gc-chip-route-ok' : 'gc-chip',
+              disabled: testing,
+              title: t('testRouteHint'),
+              onClick: onTest,
+            }, testing ? t('testingRoute') : t('testRoute')),
             member.isAgent === true ? h('span', { className: 'gc-chip gc-chip-agent' }, t('agentBadge')) : undefined,
             member.isAgent === true && member.sessionId ? h('button', {
               type: 'button',
@@ -760,15 +811,25 @@ const MAX_USER_MESSAGE = 200_000
           checked: member.isAgent === true,
           onChange: checked => onChange({ ...member, isAgent: checked, ...checked ? {} : { sessionId: '' } }),
         }),
+        testResult === undefined ? undefined : h('div', {
+          className: testResult.ok === true ? 'gc-route-result gc-route-result-ok' : 'gc-route-result gc-route-result-error',
+        },
+          testResult.ok === true
+            ? `✓ ${t('routeAvailable')} · ${testResult.latencyMs}ms`
+            : `✗ ${testResult.title}${testResult.hint ? ` — ${testResult.hint}` : ''}`,
+          testResult.error ? h('span', { className: 'gc-route-raw', title: testResult.error }, testResult.error.slice(0, 300)) : undefined,
+        ),
       )
     }
 
     /** Editor for creating or updating one room. */
-    function GroupEditor({ t, initial, models, defaultRoot = '', pickDirectory, busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
+    function GroupEditor({ t, initial, models, defaultRoot = '', pickDirectory, testRoute, busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
       const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(initial)))
       const [error, setError] = useState('')
       const [saving, setSaving] = useState(false)
       const [picking, setPicking] = useState(false)
+      const [testingId, setTestingId] = useState('')
+      const [testResults, setTestResults] = useState({})
       const editing = initial.id !== undefined
       const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
       const close = () => {
@@ -779,6 +840,27 @@ const MAX_USER_MESSAGE = 200_000
         ...current,
         members: current.members.map((candidate, at) => at === index ? member : candidate),
       }))
+      const testMember = async member => {
+        if (testingId !== '' || typeof testRoute !== 'function') return
+        const provider = String(member.provider ?? '').trim()
+        const model = String(member.model ?? '').trim()
+        if (provider.length === 0 || model.length === 0) {
+          setTestResults(current => ({ ...current, [member.id]: { ok: false, title: t('routeMissing'), hint: '', latencyMs: 0 } }))
+          return
+        }
+        setTestingId(member.id)
+        try {
+          const result = await testRoute(provider, model)
+          setTestResults(current => ({ ...current, [member.id]: result }))
+        } catch (failure) {
+          setTestResults(current => ({
+            ...current,
+            [member.id]: { ok: false, title: failure instanceof Error ? failure.message : String(failure), hint: '', latencyMs: 0 },
+          }))
+        } finally {
+          setTestingId('')
+        }
+      }
       const removeMember = index => setDraft(current => {
         if (current.members.length <= 1) {
           setError(t('noMembers'))
@@ -995,6 +1077,9 @@ const MAX_USER_MESSAGE = 200_000
           onChange: next => updateMember(index, next),
           onRemove: () => removeMember(index),
           onLead: () => makeLead(index),
+          onTest: () => { void testMember(member) },
+          testing: testingId === member.id,
+          testResult: testResults[member.id],
         })),
         h('p', { className: 'gc-hint' }, t('tokens')),
         h('p', { className: 'gc-hint' }, t('createHint')),
@@ -1030,6 +1115,10 @@ const MAX_USER_MESSAGE = 200_000
             h('button', { type: 'button', className: 'gc-modal-close', onClick: onClose, 'aria-label': t('close') }, '×'),
           ),
           h('div', { className: 'gc-modal-body' },
+            h('div', { className: 'gc-error-diagnosis' },
+              h('strong', {}, classifyFailure(detail.detail).title),
+              h('span', {}, classifyFailure(detail.detail).hint),
+            ),
             h('div', { className: 'gc-error-detail' }, detail.detail),
             detail.command ? h('div', { className: 'gc-error-block' },
               h('div', { className: 'gc-error-label' }, t('errorCommand')),
@@ -1096,6 +1185,11 @@ const MAX_USER_MESSAGE = 200_000
           (message.stream ?? '').length > 0
             ? h(React.Fragment, {}, message.stream, h('span', { className: 'gc-caret', 'aria-hidden': true }))
             : (message.text ?? '').length > 0 ? undefined : t('agentRunning'),
+        ) : undefined,
+        message.errorDetail ? h('div', { className: 'gc-log-diagnosis' },
+          h('strong', {}, classifyFailure(message.errorDetail).title),
+          h('span', {}, classifyFailure(message.errorDetail).hint),
+          h('small', {}, message.errorDetail.slice(0, 500)),
         ) : undefined,
         h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
       )
@@ -1830,7 +1924,7 @@ const MAX_USER_MESSAGE = 200_000
               } catch (failure) {
                 setError(failure instanceof Error ? failure.message : String(failure))
                 await cancelAgentTurn(bound.sessionId)
-                await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId: bound.sessionId }).catch(() => {})
+                await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId: bound.sessionId, detail: failure instanceof Error ? failure.message : String(failure) }).catch(() => {})
               } finally {
                 setAgentPending(current => current.filter(id => id !== member.id))
               }
@@ -2535,6 +2629,7 @@ const MAX_USER_MESSAGE = 200_000
           models,
           defaultRoot: data?.defaultRoot ?? '',
           pickDirectory: props.pickDirectory,
+          testRoute: props.testRoute,
           busy: busyAction !== '',
           serverError: editorError,
           onCancel: () => setEditor(undefined),
@@ -2673,6 +2768,9 @@ const MAX_USER_MESSAGE = 200_000
       .gc-error-row { border: 1px solid #f3d9b5; border-radius: 8px; background: #fff; padding: 7px 9px; }
       .gc-error-title { font-size: 11px; font-weight: 650; color: #92400e; margin-bottom: 3px; }
       .gc-error-detail { font-size: 11px; color: #b45309; overflow-wrap: anywhere; }
+      .gc-error-diagnosis { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; padding: 8px 10px; border: 1px solid #fecaca; border-radius: 7px; background: #fef2f2; color: #991b1b; font-size: 12px; }
+      .gc-error-diagnosis strong { font-size: 12px; }
+      .gc-error-diagnosis span { color: #b91c1c; line-height: 1.5; }
       .gc-error-pre { margin: 5px 0 0; padding: 6px 8px; max-height: 110px; overflow: auto; border-radius: 5px; background: #f8fafc; color: #334155; font-family: var(--dsw-font-family-code, ui-monospace, monospace); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
       .gc-error-output { color: #7f1d1d; background: #fef2f2; }
       .gc-error-note { margin: 2px 0 0; color: #92400e; font-size: 10px; line-height: 1.5; }
@@ -2796,6 +2894,8 @@ const MAX_USER_MESSAGE = 200_000
       .gc-review-link { flex: none; font-size: 10px; color: var(--dsw-alias-state-business-primary, #2563eb); }
       .gc-log-toggle { color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 12px; width: 14px; text-align: center; flex: none; }
       .gc-log-body { margin: 0; padding: 8px 10px; max-height: 260px; overflow: auto; overscroll-behavior: contain; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary, #5b6068); font-family: var(--dsw-font-family-code, ui-monospace, monospace); }
+      .gc-log-diagnosis { display: flex; flex-direction: column; gap: 2px; margin: 6px 10px 9px; padding: 7px 9px; border: 1px solid #fecaca; border-radius: 7px; background: #fef2f2; color: #991b1b; font-size: 11px; }
+      .gc-log-diagnosis small { color: #b91c1c; opacity: .8; overflow-wrap: anywhere; }
       .gc-section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
       .gc-section-title { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, #8a8f98); }
       .gc-member-card { display: flex; flex-direction: column; gap: 8px; padding: 11px; border: 1px solid var(--dsw-alias-border-l1, #e5e7eb); border-radius: 10px; background: var(--dsw-alias-card-fill, #fafbfc); }
@@ -2821,6 +2921,11 @@ const MAX_USER_MESSAGE = 200_000
         .gc-member-row { grid-template-columns: 56px 1fr; }
         .gc-field-model { grid-column: 1 / -1; }
         .gc-member-actions { grid-column: 1 / -1; justify-content: flex-end; }
+      .gc-chip-route-ok { border-color: #22c55e; color: #15803d; background: #f0fdf4; }
+      .gc-route-result { margin-top: 6px; padding: 7px 9px; border-radius: 7px; font-size: 11px; line-height: 1.5; }
+      .gc-route-result-ok { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
+      .gc-route-result-error { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+      .gc-route-raw { display: block; margin-top: 3px; opacity: .75; font-size: 10px; overflow-wrap: anywhere; }
         .gc-mode-grid { grid-template-columns: 1fr; }
         .gc-msg-main { max-width: 88%; }
       }
@@ -2846,7 +2951,7 @@ const MAX_USER_MESSAGE = 200_000
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.12.10' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.13.1' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
@@ -2895,7 +3000,7 @@ const MAX_USER_MESSAGE = 200_000
               if (!result.ok) throw new Error(result.error?.message ?? 'Agent 会话没有接受任务。')
             })
           } catch (error) {
-            await api({ action: 'agent-end', groupId: group.id, memberId: member.id, sessionId }).catch(() => {})
+            await api({ action: 'agent-end', groupId: group.id, memberId: member.id, sessionId, detail: error instanceof Error ? error.message : String(error) }).catch(() => {})
             throw error
           }
         }
@@ -2935,7 +3040,7 @@ const MAX_USER_MESSAGE = 200_000
         ctx.slots.inject('main', () => ctx.slots.register({          name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory, openExternal }),
+          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory, openExternal, testRoute }),
         }, GroupChatPanel))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',

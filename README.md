@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.12.10** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.13.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -18,7 +18,9 @@
 - **发送队列**：Agent 或普通 Bot 还在生成时，可以继续输入并发送；消息会在当前执行结束后按顺序自动发出。
 - **复制 / 分叉**：每条消息下方都有「复制」和「分叉」。分叉会以该消息为终点复制群历史，创建一个成员配置相同的新群，后续消息清空，Agent 会话重新开始。
 - **顺序讨论与执行记录归属**：全员模式下 Agent 逐个执行，后一个会等前一个的 `turn/end` 后才启动；每个 Agent 的执行记录显示在对应最终消息的卡片下方。
-- **远程命令提示**：Bot/Agent prompt 增加 ssh 引号与 EOF 防护：复杂远程命令先写脚本再 scp，引号错误不要原样重试。
+- **模型自检**：成员设置里的「测试通道」会对所选 provider/model 发一次最小请求，显示可用/延迟，或分类后的失败原因。
+- **错误解释**：模型/Agent 失败会分类为模型通道不可用、上游站点错误、认证、限流、上下文超限、超时、网络等，并显示处理建议和原始错误。
+- **远程命令提示**：复杂 ssh 命令先写脚本再 scp，引号/EOF 错误不要原样重试。
 - **刷新后运行状态**：Host 返回 `running` / `agentPending`；刷新后仍显示 Agent 执行提示、实时日志和停止按钮。
 - **Agent 会话自愈**：重载时把 running 日志标为中断并清空该成员的 `sessionId`；成员编辑可重置会话；停止/超时调用 `session.cancel()`。
 - **执行记录收纳**：每条 Bot 消息下方对应一条「⚙ Agent 执行记录 · N」，点击弹窗查看；不再把所有记录合并到底部，运行中的记录保持展开。
