@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'groupChat'
     const PANEL_ID = 'group-chat'
+const MAX_USER_MESSAGE = 200_000
     const API = '/group-chat/api'
 
     const zh = {
@@ -110,6 +111,8 @@ window.__ModuleLoader__.load({
       agentMember: '作为 Agent 运行',
       agentMemberHint: '为该成员绑定真实 DSH 会话，使用完整工具、MCP、子代理和命令能力。',
       agentBadge: 'Agent',
+      resetSession: '重置会话',
+      resetSessionHint: '清空这个 Agent 绑定的 DSH 会话；下一次发言会新建会话。',
       agentRunning: 'Agent 正在执行',
       agentError: 'Agent 启动失败',
       review: '请群友检查',
@@ -139,6 +142,10 @@ window.__ModuleLoader__.load({
       checkUpdate: '立即检查',
       installUpdate: '下载并安装',
       updatePendingRestart: '新版本已安装，重启 DSH 后生效。',
+      attachFile: '添加图片或文件',
+      removeAttachment: '移除附件',
+      attachmentOnly: '（发送了附件）',
+      attachmentTooLarge: '单个文件不能超过 50 MB。',
     }
 
     const en = {
@@ -242,6 +249,8 @@ window.__ModuleLoader__.load({
       agentMember: 'Run as Agent',
       agentMemberHint: 'Bind this member to a real DSH session with full tools, MCP, subagents and commands.',
       agentBadge: 'Agent',
+      resetSession: 'Reset session',
+      resetSessionHint: 'Clear the DSH session bound to this Agent; the next turn creates a fresh one.',
       agentRunning: 'Agent is running',
       agentError: 'Agent failed to start',
       review: 'Ask the room to review',
@@ -271,6 +280,10 @@ window.__ModuleLoader__.load({
       checkUpdate: 'Check now',
       installUpdate: 'Download and install',
       updatePendingRestart: 'A new version is installed; restart DSH to apply it.',
+      attachFile: 'Attach image or file',
+      removeAttachment: 'Remove attachment',
+      attachmentOnly: '(attachment)',
+      attachmentTooLarge: 'Each file must be 50 MB or smaller.',
     }
 
     const MODES = ['lead', 'all', 'mention']
@@ -581,14 +594,21 @@ window.__ModuleLoader__.load({
       const transcript = (group.messages ?? [])
         .filter(message => message.role === 'user' || message.role === 'bot')
         .slice(-40)
-        .map(message => `${message.name}：${String(message.text ?? '').slice(0, 2000)}`)
+        .map(message => {
+          const attachmentText = Array.isArray(message.attachments) && message.attachments.length > 0
+            ? `\n[附件：${message.attachments.map(item => `${item.name} → ${item.path}`).join('；')}]`
+            : ''
+          return `${message.name}：${String(message.text ?? '').slice(0, 200_000)}${attachmentText}`
+        })
         .join('\n')
-        .slice(-18_000)
+        .slice(-400_000)
       return [
         `你是群聊「${group.name}」的 Agent 成员「${member.name}」。`,
         member.persona.length > 0 ? `你的人设：${member.persona}` : '',
         '你运行在真实 DSH Agent 会话里，拥有当前 profile 启用的完整工具、MCP、子代理和命令能力。',
         '请以群成员身份回复，并实际使用工具完成任务；不要只给建议。需要的信息先自己查，做完再汇报。',
+        '通过 ssh 执行远程命令时避免多层引号嵌套：复杂命令先写成本地 .sh，再用 scp 传到远端执行；带括号、$、反引号或引号的远程命令尤其容易解析失败。',
+        '如果一条命令因引号/EOF 报错，不要原样重试；改成脚本文件或更简单的单层引号命令。',
         '只输出要发到群里的话，不要写名字前缀，不要解释你是 AI；需要时简短说明你做了什么。',
         '',
         '群聊记录：',
@@ -690,6 +710,12 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'gc-member-actions' },
             member.isAgent === true ? h('span', { className: 'gc-chip gc-chip-agent' }, t('agentBadge')) : undefined,
+            member.isAgent === true && member.sessionId ? h('button', {
+              type: 'button',
+              className: 'gc-chip',
+              title: t('resetSessionHint'),
+              onClick: () => onChange({ ...member, sessionId: '' }),
+            }, t('resetSession')) : undefined,
             h('button', {
               type: 'button',
               className: member.isLead ? 'gc-chip gc-chip-active' : 'gc-chip',
@@ -1205,10 +1231,30 @@ window.__ModuleLoader__.load({
       return nodes.length === 0 ? source : nodes
     }
 
+    /** A one-line entry point for completed Agent execution logs. */
+    function LogSummary({ t, logs, onOpen }) {
+      const running = logs.filter(log => log.status === 'running')
+      if (running.length > 0) return h('div', { className: 'gc-log-stack' }, running.map(log => h(LogCard, {
+        key: log.id,
+        t,
+        message: log,
+      })))
+      return h('button', {
+        type: 'button',
+        className: 'gc-log-summary',
+        title: t('agentLogs'),
+        onClick: onOpen,
+      }, `⚙ ${t('agentLogs')} · ${logs.length}`, h('span', { 'aria-hidden': true }, '▸'))
+    }
+
     /** One transcript row. */
-    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, onEdit, copied, forking, agentLog, agentLogCopied, agentLogForking, groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
+    function MessageRow({ t, message, models, onReview, onError, onCopy, onFork, onEdit, onOpenLogs, copied, forking, agentLogs = [], groupId, onOpenFile, onPreviewImage, onOpenExternal, onContextMenu }) {
       if (message.agentLog === true || message.role === 'log') {
-        return h(LogCard, { t, message, onReview, onCopy, onFork, copied, forking })
+        return h(LogSummary, {
+          t,
+          logs: [message],
+          onOpen: () => { if (typeof onOpenLogs === 'function') onOpenLogs([message]) },
+        })
       }
       if (message.role === 'system') {
         return h('div', { className: 'gc-system-wrap' },
@@ -1219,6 +1265,7 @@ window.__ModuleLoader__.load({
       const mine = message.role === 'user'
       const streaming = message.streaming === true
       const tools = Array.isArray(message.tools) ? message.tools : []
+      const attachments = Array.isArray(message.attachments) ? message.attachments : []
       return h('article', { className: mine ? 'gc-msg gc-msg-mine' : 'gc-msg' },
         h(Avatar, { emoji: message.emoji, color: mine ? '#2563eb' : message.color, size: 30 }),
         h('div', { className: 'gc-msg-main' },
@@ -1235,6 +1282,32 @@ window.__ModuleLoader__.load({
                 : '',
             streaming && (message.text ?? '').length > 0 ? h('span', { className: 'gc-caret', 'aria-hidden': true }) : undefined,
           ),
+          attachments.length > 0 ? h('div', { className: 'gc-message-attachments' },
+            attachments.map(item => item.kind === 'image'
+              ? h('button', {
+                key: item.id,
+                type: 'button',
+                className: 'gc-message-attachment-image',
+                title: item.name,
+                onClick: () => {
+                  if (typeof onPreviewImage === 'function') onPreviewImage({
+                    src: `/group-chat/file?groupId=${encodeURIComponent(groupId)}&path=${encodeURIComponent(item.path)}`,
+                    alt: item.name,
+                    path: item.path,
+                  })
+                },
+              }, h('img', {
+                src: `/group-chat/file?groupId=${encodeURIComponent(groupId)}&path=${encodeURIComponent(item.path)}`,
+                alt: item.name,
+              }))
+              : h('button', {
+                key: item.id,
+                type: 'button',
+                className: 'gc-message-attachment',
+                title: item.path,
+                onClick: () => { if (typeof onOpenFile === 'function') onOpenFile(item.path) },
+              }, h('span', { 'aria-hidden': true }, '📄'), h('span', {}, item.name))),
+          ) : undefined,
           tools.length > 0 ? h('div', { className: 'gc-tools' },
             tools.map((tool, index) => {
               const label = `${tool.ok === false ? '⚠' : '🔧'} ${tool.name}${tool.detail ? ` · ${tool.detail}` : ''}`
@@ -1275,15 +1348,11 @@ window.__ModuleLoader__.load({
               }),
             }, `⚠ ${t('modelError')}`)
             : undefined,
-          agentLog === undefined ? undefined : h('div', { className: 'gc-msg-log' },
-            h(LogCard, {
+          agentLogs.length === 0 ? undefined : h('div', { className: 'gc-msg-log' },
+            h(LogSummary, {
               t,
-              message: agentLog,
-              onReview,
-              onCopy,
-              onFork,
-              copied: agentLogCopied === true,
-              forking: agentLogForking === true,
+              logs: agentLogs,
+              onOpen: () => { if (typeof onOpenLogs === 'function') onOpenLogs(agentLogs) },
             }),
           ),
           h(MessageActions, { t, message, copied, forking, onCopy, onFork, onEdit: mine ? onEdit : undefined }),
@@ -1304,6 +1373,9 @@ window.__ModuleLoader__.load({
       const [typingNames, setTypingNames] = useState([])
       const [mentionIndex, setMentionIndex] = useState(0)
       const [draft, setDraft] = useState('')
+      const [attachments, setAttachments] = useState([])
+      const [uploading, setUploading] = useState(false)
+      const fileInputRef = useRef(null)
       const [queued, setQueued] = useState([])
       const [copiedId, setCopiedId] = useState('')
       const [forkingId, setForkingId] = useState('')
@@ -1312,6 +1384,7 @@ window.__ModuleLoader__.load({
       const [busyAction, setBusyAction] = useState('')
       const [errorDetail, setErrorDetail] = useState(undefined)
       const [failedOpen, setFailedOpen] = useState(false)
+      const [logsModal, setLogsModal] = useState(undefined)
       const [previewImage, setPreviewImage] = useState(undefined)
       const [fileMenu, setFileMenu] = useState(undefined)
       const [updateOpen, setUpdateOpen] = useState(false)
@@ -1324,24 +1397,36 @@ window.__ModuleLoader__.load({
       const update = data?.state?.update
       const groups = data?.state?.groups ?? []
       const group = groups.find(candidate => candidate.id === selectedId)
+      const serverAgentPending = Array.isArray(group?.agentPending)
+        ? group.agentPending.map(pending => pending.memberId).filter(Boolean)
+        : []
+      const activeAgentIds = [...new Set([...agentPending, ...serverAgentPending])]
+      const serverRunning = group?.running === true
       const isFailedLog = message => (message.agentLog === true || message.role === 'log')
         && (message.status === 'error' || String(message.text ?? '').includes('执行中断或失败'))
-      const logForMessage = new Map()
+      const logsForMessage = new Map()
       const pairedLogIds = new Set()
       const failedLogIds = new Set()
       if (group !== undefined) {
         const pendingByMember = new Map()
         for (const message of group.messages) {
           if (message.agentLog === true || message.role === 'log') {
-            if (message.memberId !== undefined) pendingByMember.set(message.memberId, message)
+            if (isFailedLog(message)) {
+              failedLogIds.add(message.id)
+              continue
+            }
+            if (message.memberId !== undefined) {
+              const pending = pendingByMember.get(message.memberId) ?? []
+              pending.push(message)
+              pendingByMember.set(message.memberId, pending)
+            }
             continue
           }
           if (message.role === 'bot' && message.memberId !== undefined && pendingByMember.has(message.memberId)) {
-            const log = pendingByMember.get(message.memberId)
+            const logs = pendingByMember.get(message.memberId)
             pendingByMember.delete(message.memberId)
-            logForMessage.set(message.id, log)
-            pairedLogIds.add(log.id)
-            if (isFailedLog(log)) failedLogIds.add(log.id)
+            if (logs.length > 0) logsForMessage.set(message.id, logs)
+            for (const log of logs) pairedLogIds.add(log.id)
           }
         }
       }
@@ -1356,15 +1441,27 @@ window.__ModuleLoader__.load({
         ? currentRoundFailedLogs
         : allFailedLogs.slice(-1)
       for (const log of failedLogs) failedLogIds.add(log.id)
-      const agentLogs = group === undefined
-        ? []
-        : group.messages.filter(message => (message.agentLog === true || message.role === 'log')
-          && !isFailedLog(message)
-          && !pairedLogIds.has(message.id)
-          && !failedLogIds.has(message.id))
       const visibleMessages = group === undefined
         ? []
         : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
+      if (group !== undefined) {
+        for (let index = group.messages.length - 1; index >= 0; index -= 1) {
+          const log = group.messages[index]
+          if ((log.agentLog !== true && log.role !== 'log') || pairedLogIds.has(log.id) || failedLogIds.has(log.id)) continue
+          const owner = [...visibleMessages].reverse().find(message => message.role === 'bot' && message.memberId === log.memberId)
+          if (owner === undefined) continue
+          const existing = logsForMessage.get(owner.id) ?? []
+          existing.push(log)
+          logsForMessage.set(owner.id, existing)
+          pairedLogIds.add(log.id)
+        }
+      }
+      const shownLogIds = new Set([...logsForMessage.values()].flat().map(log => log.id))
+      const liveOrphanLogs = group === undefined
+        ? []
+        : group.messages.filter(message => (message.agentLog === true || message.role === 'log')
+          && message.status === 'running'
+          && !shownLogIds.has(message.id))
 
       useEffect(() => {
         if (fileMenu === undefined) return undefined
@@ -1523,7 +1620,7 @@ window.__ModuleLoader__.load({
       /** Re-open a user message for editing, removing its replies. */
       const editUserMessage = async message => {
         if (group === undefined || message.role !== 'user') return
-        if (sending || agentPending.length > 0) {
+        if (sending || activeAgentIds.length > 0 || serverRunning) {
           setError(t('stopBeforeEdit'))
           return
         }
@@ -1596,13 +1693,14 @@ window.__ModuleLoader__.load({
       }
 
       /** Append the optimistic user bubble while the Host answers. */
-      const optimistic = (room, text) => {
+      const optimistic = (room, text, files = []) => {
         const message = {
           id: `local-${Date.now()}`,
           role: 'user',
           name: t('you'),
           emoji: '🙂',
           text,
+          ...files.length > 0 ? { attachments: files } : {},
           at: new Date().toISOString(),
         }
         setData(current => current === undefined ? current : {
@@ -1678,7 +1776,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const deliver = async (target, text, mentions, restoreDraft) => {
+      const deliver = async (target, text, mentions, restoreDraft, attached = []) => {
         const responders = mentions.length > 0
           ? target.members.filter(member => mentions.includes(member.id))
           : target.mode === 'all'
@@ -1698,11 +1796,11 @@ window.__ModuleLoader__.load({
         setError('')
         setSending(true)
         setSendingGroupId(target.id)
-        optimistic(target, text)
+        optimistic(target, text, attached)
         setTypingNames(responders.filter(member => member !== undefined && member.isAgent !== true).map(member => member.name))
         let settledRoom = target
         try {
-          const payload = await api({ action: 'send', groupId: target.id, text, mentions })
+          const payload = await api({ action: 'send', groupId: target.id, text, mentions, attachments: attached })
           setData(payload)
           const room = payload.state.groups.find(candidate => candidate.id === target.id)
           if (room !== undefined) {
@@ -1731,6 +1829,8 @@ window.__ModuleLoader__.load({
                 currentRoom = after?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
               } catch (failure) {
                 setError(failure instanceof Error ? failure.message : String(failure))
+                await cancelAgentTurn(bound.sessionId)
+                await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId: bound.sessionId }).catch(() => {})
               } finally {
                 setAgentPending(current => current.filter(id => id !== member.id))
               }
@@ -1754,26 +1854,73 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /** Upload files to the room and hold them until send. */
+      const uploadFiles = async files => {
+        const list = [...files]
+        if (list.length === 0) return
+        setUploading(true)
+        setError('')
+        try {
+          for (const file of list) {
+            if (file.size > 50 * 1024 * 1024) {
+              setError(t('attachmentTooLarge'))
+              continue
+            }
+            const response = await fetch('/group-chat/upload', {
+              method: 'POST',
+              headers: {
+                'content-type': file.type || 'application/octet-stream',
+                'x-file-name': encodeURIComponent(file.name || 'file'),
+              },
+              body: file,
+            })
+            const payload = await response.json().catch(() => undefined)
+            if (!response.ok || payload?.attachment === undefined) {
+              throw new Error(payload?.error ?? `上传失败（${response.status}）`)
+            }
+            setAttachments(current => [...current, payload.attachment])
+          }
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        } finally {
+          setUploading(false)
+          if (fileInputRef.current !== null) fileInputRef.current.value = ''
+        }
+      }
+
+      /** Upload pasted or dropped clipboard files. */
+      const filesFromTransfer = event => {
+        const transfer = event.clipboardData ?? event.dataTransfer
+        if (transfer === undefined) return []
+        return [...transfer.items]
+          .filter(item => item.kind === 'file')
+          .map(item => item.getAsFile())
+          .filter(file => file !== null)
+      }
+
       const send = async () => {
         if (group === undefined) return
         const text = draft.trim()
-        if (text.length === 0) return
+        if (text.length === 0 && attachments.length === 0) return
+        const effectiveText = text.length > 0 ? text : t('attachmentOnly')
         const mentions = mentionedMembers(text, group.members).map(member => member.id)
         if (group.mode === 'mention' && mentions.length === 0) {
           setError(t('mentionRequired'))
           return
         }
+        const files = attachments
         setDraft('')
-        if (sending || agentPending.length > 0) {
-          setQueued(current => [...current, { groupId: group.id, text, mentions }])
+        setAttachments([])
+        if (sending || activeAgentIds.length > 0 || serverRunning) {
+          setQueued(current => [...current, { groupId: group.id, text: effectiveText, mentions, attachments: files }])
           setError('')
           return
         }
-        await deliver(group, text, mentions, true)
+        await deliver(group, effectiveText, mentions, true, files)
       }
 
       useEffect(() => {
-        if (sending || agentPending.length > 0 || queued.length === 0) return
+        if (sending || activeAgentIds.length > 0 || serverRunning || queued.length === 0) return
         const next = queued[0]
         const target = data?.state.groups.find(candidate => candidate.id === next.groupId)
         if (target === undefined) {
@@ -1781,7 +1928,7 @@ window.__ModuleLoader__.load({
           return
         }
         setQueued(current => current.slice(1))
-        void deliver(target, next.text, next.mentions, false)
+        void deliver(target, next.text, next.mentions, false, next.attachments ?? [])
       }, [sending, agentPending.length, queued, data])
 
       const removeQueued = index => {
@@ -1792,6 +1939,7 @@ window.__ModuleLoader__.load({
         const item = queued[index]
         if (item === undefined) return
         setDraft(item.text)
+        setAttachments(Array.isArray(item.attachments) ? item.attachments : [])
         removeQueued(index)
         inputRef.current?.focus()
       }
@@ -1800,7 +1948,7 @@ window.__ModuleLoader__.load({
         const item = queued[index]
         if (item === undefined) return
         setQueued(current => [item, ...current.filter((_item, at) => at !== index)])
-        if (sending || agentPending.length > 0) void stop()
+        if (sending || activeAgentIds.length > 0 || serverRunning) void stop()
       }
 
       /** Copy one message (including a live Agent stream) to the clipboard. */
@@ -1835,6 +1983,10 @@ window.__ModuleLoader__.load({
       const stop = async () => {
         if (group === undefined) return
         stopRequested.current = true
+        for (const memberId of agentPending) {
+          const member = group.members.find(candidate => candidate.id === memberId)
+          if (member?.sessionId) void cancelAgentTurn(member.sessionId)
+        }
         try {
           const payload = await api({ action: 'stop', groupId: group.id })
           if (payload?.state !== undefined) setData(payload)
@@ -2133,15 +2285,13 @@ window.__ModuleLoader__.load({
                     ),
                   )
                   : visibleMessages.map(message => {
-                    const agentLog = logForMessage.get(message.id)
-                    const visibleLog = agentLog === undefined || isFailedLog(agentLog) ? undefined : agentLog
+                    const agentLogs = logsForMessage.get(message.id) ?? []
                     return h(MessageRow, {
                       key: message.id, t, message, models, onReview: reviewRun, onError: setErrorDetail,
                       onCopy: copyMessage, onFork: forkMessage, copied: copiedId === message.id, forking: forkingId === message.id,
                       onEdit: message.role === 'user' ? editUserMessage : undefined,
-                      agentLog: visibleLog,
-                      agentLogCopied: visibleLog !== undefined && copiedId === visibleLog.id,
-                      agentLogForking: visibleLog !== undefined && forkingId === visibleLog.id,
+                      onOpenLogs: logs => setLogsModal(logs),
+                      agentLogs,
                       groupId: group.id,
                       onOpenFile: path => openPath(group.id, path),
                       onPreviewImage: image => setPreviewImage(image),
@@ -2154,20 +2304,29 @@ window.__ModuleLoader__.load({
                       }),
                     })
                   }),
-                agentLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
-                  h('div', { className: 'gc-log-stack-head' }, `${t('agentLogs')} · ${agentLogs.length}`),
-                  agentLogs.map(log => h(MessageRow, {
-                    key: log.id, t, message: log, models, onReview: reviewRun,
-                    onCopy: copyMessage, onFork: forkMessage, copied: copiedId === log.id, forking: forkingId === log.id,
-                  })),
-                ) : undefined,
                 sending && sendingGroupId === group.id ? h('div', { className: 'gc-typing' },
                   h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
-                  h('span', {}, `${(typingNames.length > 0 ? typingNames : group.members.slice(0, 1).map(member => member.name)).join('、')} ${t('sending')}…`),
+                  h('span', {}, `${typingNames.length > 0 ? `${typingNames.join('、')} ` : ''}${t('sending')}…`),
                 ) : undefined,
-                agentPending.length > 0 ? h('div', { className: 'gc-typing' },
+                liveOrphanLogs.length > 0 ? h('div', { className: 'gc-log-stack' },
+                  liveOrphanLogs.map(log => h(LogCard, {
+                    key: log.id,
+                    t,
+                    message: log,
+                    onReview: reviewRun,
+                    onCopy: copyMessage,
+                    onFork: forkMessage,
+                    copied: copiedId === log.id,
+                    forking: forkingId === log.id,
+                  })),
+                ) : undefined,
+                serverRunning && !sending && activeAgentIds.length === 0 ? h('div', { className: 'gc-typing' },
                   h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
-                  h('span', {}, `${group.members.filter(member => agentPending.includes(member.id)).map(member => member.name).join('、')} ${t('agentRunning')}…`),
+                  h('span', {}, `${t('sending')}…`),
+                ) : undefined,
+                activeAgentIds.length > 0 ? h('div', { className: 'gc-typing' },
+                  h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
+                  h('span', {}, `${group.members.filter(member => activeAgentIds.includes(member.id)).map(member => member.name).join('、')} ${t('agentRunning')}…`),
                 ) : undefined,
               ),
               h('div', { className: 'gc-composer-wrap' },
@@ -2187,8 +2346,7 @@ window.__ModuleLoader__.load({
                   )),
                 ) : undefined,
                 h('div', { className: 'gc-composer' },
-                  queued.length > 0 ? h('div', { className: 'gc-queue' },
-                    queued.map((item, index) => item.groupId !== group.id ? undefined : h('div', {
+                  queued.length > 0 ? h('div', { className: 'gc-queue' },                    queued.map((item, index) => item.groupId !== group.id ? undefined : h('div', {
                       key: `${item.groupId}-${index}-${item.text.slice(0, 12)}`,
                       className: 'gc-queue-row',
                     },
@@ -2198,14 +2356,51 @@ window.__ModuleLoader__.load({
                       h('button', { type: 'button', className: 'gc-queue-action gc-queue-delete', onClick: () => removeQueued(index) }, t('delete')),
                     )),
                   ) : undefined,
+                  attachments.length > 0 ? h('div', { className: 'gc-attachments' },
+                    attachments.map(item => h('span', { key: item.id, className: 'gc-attachment' },
+                      item.kind === 'image'
+                        ? h('img', { className: 'gc-attachment-thumb', src: `/group-chat/file?groupId=${encodeURIComponent(group.id)}&path=${encodeURIComponent(item.path)}`, alt: item.name })
+                        : h('span', { className: 'gc-attachment-icon', 'aria-hidden': true }, '📄'),
+                      h('span', { className: 'gc-attachment-name', title: item.name }, item.name),
+                      h('button', {
+                        type: 'button',
+                        className: 'gc-attachment-remove',
+                        'aria-label': t('removeAttachment'),
+                        onClick: () => setAttachments(current => current.filter(candidate => candidate.id !== item.id)),
+                      }, '×'),
+                    )),
+                  ) : undefined,
+                  h('input', {
+                    ref: fileInputRef,
+                    type: 'file',
+                    multiple: true,
+                    style: { display: 'none' },
+                    onChange: event => { void uploadFiles(event.target.files ?? []) },
+                  }),
                   h('textarea', {
                     ref: inputRef,
                     className: 'gc-composer-input',
                     rows: 2,
                     value: draft,
+                    maxLength: MAX_USER_MESSAGE,
                     placeholder: t('placeholder'),
                     onChange: event => setDraft(event.target.value),
                     onKeyDown: onComposerKey,
+                    onPaste: event => {
+                      const files = filesFromTransfer(event)
+                      if (files.length === 0) return
+                      event.preventDefault()
+                      void uploadFiles(files)
+                    },
+                    onDragOver: event => {
+                      if (event.dataTransfer?.types?.includes('Files')) event.preventDefault()
+                    },
+                    onDrop: event => {
+                      const files = filesFromTransfer(event)
+                      if (files.length === 0) return
+                      event.preventDefault()
+                      void uploadFiles(files)
+                    },
                     'aria-label': t('placeholder'),
                     'aria-autocomplete': 'list',
                     'aria-expanded': mentionCandidates.length > 0,
@@ -2215,14 +2410,22 @@ window.__ModuleLoader__.load({
                       : undefined,
                   }),
                   h('div', { className: 'gc-composer-bar' },
-                    h('span', { className: 'gc-composer-hint' }, 'Enter ↵'),
+                    h('span', { className: 'gc-composer-hint' }, `${draft.length} / ${MAX_USER_MESSAGE} · Enter ↵`),
                     h('div', { className: 'gc-composer-actions' },
-                      sending ? h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void stop() } },
+                      h('button', {
+                        type: 'button',
+                        className: 'gc-icon-btn',
+                        title: t('attachFile'),
+                        'aria-label': t('attachFile'),
+                        disabled: uploading,
+                        onClick: () => fileInputRef.current?.click(),
+                      }, uploading ? '…' : '📎'),
+                      (sending || serverRunning || activeAgentIds.length > 0) ? h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void stop() } },
                         h(Glyph, { name: 'stop' }), t('stop')) : undefined,
                       h('button', {
                         type: 'button',
                         className: 'gc-btn gc-btn-primary',
-                        disabled: draft.trim().length === 0,
+                        disabled: (draft.trim().length === 0 && attachments.length === 0) || uploading,
                         onClick: () => { void send() },
                       }, h(Glyph, { name: 'send' }), t('send')),
                     ),
@@ -2260,6 +2463,20 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => setUpdateOpen(false) }, t('close')),
           ),
         )) : undefined,
+        logsModal === undefined ? undefined : h(Modal, {
+          t,
+          title: `${t('agentLogs')} · ${logsModal.length}`,
+          onClose: () => setLogsModal(undefined),
+        }, logsModal.map(log => h(LogCard, {
+          key: log.id,
+          t,
+          message: log,
+          onReview: reviewRun,
+          onCopy: copyMessage,
+          onFork: forkMessage,
+          copied: copiedId === log.id,
+          forking: forkingId === log.id,
+        }))),
         failedOpen ? h(Modal, {
           t,
           title: `${t('failedLogs')} · ${failedLogs.length}`,
@@ -2418,6 +2635,10 @@ window.__ModuleLoader__.load({
       .gc-msg-mine .gc-bubble { border-top-left-radius: 12px; border-top-right-radius: 3px; }
       .gc-bubble-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 10%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 30%, transparent); }
       .gc-system { align-self: center; max-width: 80%; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; text-align: center; }
+      .gc-message-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+      .gc-message-attachment, .gc-message-attachment-image { padding: 0; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 7px; background: var(--dsw-alias-card-fill, #f7f8fa); color: inherit; font: inherit; cursor: pointer; overflow: hidden; }
+      .gc-message-attachment { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; font-size: 11px; }
+      .gc-message-attachment-image img { display: block; max-width: 220px; max-height: 160px; object-fit: cover; }
       .gc-system-wrap { display: flex; flex-direction: column; align-items: center; gap: 2px; }
       .gc-msg-log { display: flex; flex-direction: column; margin-top: 6px; width: 100%; }
       .gc-msg-actions { display: flex; align-items: center; gap: 2px; margin-top: 2px; opacity: 0; transition: opacity .12s ease; }
@@ -2434,6 +2655,12 @@ window.__ModuleLoader__.load({
       .gc-suggestion:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-composer-wrap { position: relative; padding: 10px 18px 16px; }
       .gc-queue { display: flex; flex-direction: column; gap: 4px; margin: 0 0 6px; }
+      .gc-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+      .gc-attachment { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 4px 6px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 7px; background: var(--dsw-alias-card-fill, #f7f8fa); font-size: 11px; }
+      .gc-attachment-thumb { width: 28px; height: 28px; border-radius: 4px; object-fit: cover; }
+      .gc-attachment-icon { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: #fff; }
+      .gc-attachment-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .gc-attachment-remove { border: 0; background: transparent; color: #8a8f98; font-size: 15px; line-height: 1; cursor: pointer; }
       .gc-queue-row { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid color-mix(in srgb, #f59e0b 30%, transparent); border-radius: 7px; background: color-mix(in srgb, #f59e0b 10%, transparent); font-size: 11px; }
       .gc-queue-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #8a5a12; }
       .gc-queue-action { flex: none; padding: 2px 5px; border: 0; border-radius: 4px; background: transparent; color: #2563eb; font: inherit; font-size: 10px; cursor: pointer; }
@@ -2553,6 +2780,8 @@ window.__ModuleLoader__.load({
       .gc-tool-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 9%, transparent); color: var(--dsw-alias-state-error-primary, #d93025); }
       .gc-log { align-self: stretch; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 10px; background: var(--dsw-alias-card-fill, #f7f8fa); overflow: hidden; }
       .gc-log-stack { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l2, #d8dbe0); }
+      .gc-log-summary { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; padding: 3px 8px; border: 1px solid var(--dsw-alias-border-l2, #d8dbe0); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-tertiary, #8a8f98); font: inherit; font-size: 10px; cursor: pointer; }
+      .gc-log-summary:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f3f5); }
       .gc-failed-summary { position: sticky; top: 0; z-index: 3; align-self: stretch; border: 1px solid #fecaca; border-radius: 10px; background: color-mix(in srgb, #ef4444 6%, var(--dsw-alias-card-fill, #fff)); overflow: hidden; }
       .gc-failed-head { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 11px; border: 0; background: transparent; color: #b91c1c; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
       .gc-failed-chevron { color: #b91c1c; }
@@ -2617,7 +2846,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.11.0' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.12.10' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
@@ -2641,9 +2870,20 @@ window.__ModuleLoader__.load({
           }
           return { sessionId, payload }
         }
-        /** Ask one bound Agent session to run a group turn. */
-        async function runAgentTurn(group, member, sessionId, prompt) {
+        /** Cancel a running turn in a bound Agent session. */
+        async function cancelAgentTurn(sessionId) {
+          if (!sessionId) return
           try {
+            await ctx.sessions.using(sessionId, { source: 'controllerOperation' }, async reference => {
+              await reference.binding.session.cancel()
+            })
+          } catch {
+            // The session may already be idle or gone.
+          }
+        }
+
+        /** Ask one bound Agent session to run a group turn. */
+        async function runAgentTurn(group, member, sessionId, prompt) {          try {
             await ctx.workspaces.unarchiveSession(sessionId)
           } catch {
             // A session that is not archived rejects this harmless call.

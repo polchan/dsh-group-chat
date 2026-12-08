@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.11.0).
+ * Host half of the Group chat bundle (v0.12.10).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.11.0'
+const PLUGIN_VERSION = '0.12.10'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
@@ -28,6 +28,7 @@ export const inject = ['llm', 'webServer']
 /** JSON API path. */
 const API_PATH = '/group-chat/api'
 const FILE_PATH = '/group-chat/file'
+const UPLOAD_PATH = '/group-chat/upload'
 
 /** Server-Sent Events path. */
 const EVENTS_PATH = '/group-chat/events'
@@ -41,11 +42,17 @@ const MAX_MESSAGES = 400
 /** Largest number of bots a room may hold. */
 const MAX_MEMBERS = 6
 
+/** Largest user message accepted by one send. */
+const MAX_USER_MESSAGE = 200_000
+
+/** Largest transcript slice one bot receives per message. */
+const PROMPT_MESSAGE_CHARS = 200_000
+
 /** Largest number of history messages a bot receives. */
 const HISTORY_MESSAGES = 80
 
 /** Largest number of characters of history a bot receives. */
-const HISTORY_CHARS = 18_000
+const HISTORY_CHARS = 400_000
 
 /** Model-catalog cache lifetime in milliseconds. */
 const CATALOG_TTL = 60_000
@@ -434,6 +441,8 @@ function loadState() {
           message.status = 'error'
           message.stream = ''
           message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}⚠ 执行中断（插件重载）`.slice(-12_000)
+          const member = group.members.find(candidate => candidate.id === message.memberId)
+          if (member !== undefined) member.sessionId = ''
         }
       }
     }
@@ -488,6 +497,22 @@ function normalizeMember(raw, index) {
   }
 }
 
+/** Normalize one uploaded attachment reference. */
+function normalizeAttachment(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const path = text(raw.path, 2000)
+  const name = text(raw.name, 200)
+  if (path.length === 0 || name.length === 0) return undefined
+  return {
+    id: text(raw.id, 100) || randomUUID(),
+    name,
+    path,
+    mime: text(raw.mime, 120) || 'application/octet-stream',
+    size: clamp(raw.size, 0, 100 * 1024 * 1024, 0),
+    kind: raw.kind === 'image' ? 'image' : 'file',
+  }
+}
+
 /** Normalize one stored tool record. */
 function normalizeTool(raw) {
   if (raw === null || typeof raw !== 'object') return undefined
@@ -517,7 +542,7 @@ function normalizeMessage(raw, memberById) {
   const tools = Array.isArray(raw.tools)
     ? raw.tools.map(normalizeTool).filter(tool => tool !== undefined).slice(0, 20)
     : []
-  const body = text(raw.text, 20_000)
+  const body = text(raw.text, MAX_USER_MESSAGE)
   return {
     id: text(raw.id, 80) || randomUUID(),
     role,
@@ -533,6 +558,9 @@ function normalizeMessage(raw, memberById) {
     ...agentLog ? { stream: text(raw.stream, 4000) } : {},
     at: text(raw.at, 40) || new Date().toISOString(),
     ...tools.length === 0 ? {} : { tools },
+    ...Array.isArray(raw.attachments) && raw.attachments.length > 0
+      ? { attachments: raw.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10) }
+      : {},
     ...agentLog ? { agentLog: true } : {},
     ...raw.status === 'running' || raw.status === 'done' || raw.status === 'error' ? { status: raw.status } : {},
     ...raw.error === true ? { error: true } : {},
@@ -746,7 +774,10 @@ function transcriptFor(group) {
   for (let index = group.messages.length - 1; index >= 0; index -= 1) {
     const message = group.messages[index]
     if (message.text.length === 0) continue
-    const line = `${message.name}：${message.text.slice(0, 2000)}`
+    const attachmentText = Array.isArray(message.attachments) && message.attachments.length > 0
+      ? `\n[附件：${message.attachments.map(item => `${item.name} → ${item.path}`).join('；')}]`
+      : ''
+    const line = `${message.name}：${message.text.slice(0, PROMPT_MESSAGE_CHARS)}${attachmentText}`
     if (lines.length > 0 && used + line.length > HISTORY_CHARS) break
     const bounded = line.slice(0, Math.max(0, HISTORY_CHARS - used))
     if (bounded.length === 0) break
@@ -989,6 +1020,8 @@ function systemPrompt(group, bot, fallbackRoot) {
   }
   if (group.toolsEnabled && group.allowShell) {
     lines.push('你还可以执行 PowerShell 命令；命令在工作目录中运行，请只做用户要求的事情。')
+    lines.push('通过 ssh 执行远程命令时避免多层引号嵌套：复杂命令先写成本地 .sh，再用 scp 传到远端执行；带括号、$、反引号或引号的远程命令尤其容易解析失败。')
+    lines.push('如果一条命令因引号/EOF 报错，不要原样重试；改成脚本文件或更简单的单层引号命令。')
   }
   if (group.botMentions) {
     lines.push('如果想请另一位群成员补充或接手，可以在回复里用 @对方名字 点名；系统会把消息接给对方继续讨论。')
@@ -1556,10 +1589,11 @@ export function apply(ctx) {
    * @param {object} group - room receiving the message.
    * @param {string} messageText - user text.
    * @param {string[]} mentionIds - explicitly mentioned member ids.
+   * @param {object[]} attachments - uploaded files attached to the message.
    * @param {AbortSignal} signal - cancellation from the HTTP request.
    * @returns {Promise<void>} resolution after the discussion settles.
    */
-  async function answer(group, messageText, mentionIds, signal) {
+  async function answer(group, messageText, mentionIds, attachments, signal) {
     if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，请稍候。')
     const controller = new AbortController()
     const abort = () => controller.abort()
@@ -1581,6 +1615,7 @@ export function apply(ctx) {
         name: '我',
         emoji: '🙂',
         text: messageText,
+        ...attachments.length > 0 ? { attachments } : {},
         at: new Date().toISOString(),
       })
       group.updatedAt = new Date().toISOString()
@@ -1688,8 +1723,21 @@ export function apply(ctx) {
     }
   }
 
-  /** Public state plus plugin-update information. */
-  const snapshotState = () => ({ ...publicState(state), update: publicUpdate() })
+  /** Public state plus plugin-update and live-run information. */
+  const snapshotState = () => {
+    const base = publicState(state)
+    return {
+      ...base,
+      groups: base.groups.map(group => ({
+        ...group,
+        running: running.has(group.id),
+        agentPending: [...agentPending.values()]
+          .filter(pending => pending.groupId === group.id)
+          .map(pending => ({ memberId: pending.memberId, logId: pending.logId })),
+      })),
+      update: publicUpdate(),
+    }
+  }
 
   /**
    * Dispatch one API action.
@@ -1929,12 +1977,15 @@ export function apply(ctx) {
     }
     if (action === 'send') {
       const group = requireGroup(text(payload.groupId, 80))
-      const messageText = text(payload.text, 8000)
+      const messageText = text(payload.text, MAX_USER_MESSAGE)
       if (messageText.length === 0) throw new ApiError(400, '消息不能为空。')
       const mentionIds = Array.isArray(payload.mentions)
         ? payload.mentions.map(value => text(value, 80)).filter(Boolean)
         : []
-      await answer(group, messageText, mentionIds, signal)
+      const attachments = Array.isArray(payload.attachments)
+        ? payload.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10)
+        : []
+      await answer(group, messageText, mentionIds, attachments, signal)
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     throw new ApiError(400, `未知操作：${action || '(空)'}`)
@@ -2017,6 +2068,58 @@ export function apply(ctx) {
     },
   })
   ctx.effect(() => removeRoute, 'group-chat: HTTP route')
+  const removeUploadRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: UPLOAD_PATH,
+    handler: (req, res) => {
+      void (async () => {
+        if (req.method !== 'POST') {
+          respond(res, 405, { ok: false, error: '只接受 POST 请求。' })
+          return
+        }
+        const rejection = requestRejection(req, false)
+        if (rejection !== undefined) {
+          respond(res, rejection.status, { ok: false, error: rejection.message })
+          return
+        }
+        try {
+          const chunks = []
+          let total = 0
+          for await (const chunk of req) {
+            total += chunk.length
+            if (total > 50 * 1024 * 1024) throw new ApiError(413, '文件不能超过 50 MB。')
+            chunks.push(chunk)
+          }
+          const body = Buffer.concat(chunks)
+          if (body.length === 0) throw new ApiError(400, '文件为空。')
+          const rawName = decodeURIComponent(String(req.headers['x-file-name'] ?? 'file'))
+          const name = rawName.replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file'
+          const directory = join(resolveHome(), 'group-chat', 'uploads')
+          mkdirSync(directory, { recursive: true })
+          const target = join(directory, `${randomUUID()}-${name}`)
+          writeFileSync(target, body)
+          const mime = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0]
+          respond(res, 200, {
+            ok: true,
+            attachment: {
+              id: randomUUID(),
+              name,
+              path: target,
+              mime,
+              size: body.length,
+              kind: mime.startsWith('image/') ? 'image' : 'file',
+            },
+          })
+        } catch (error) {
+          respond(res, error instanceof ApiError ? error.status : 500, {
+            ok: false,
+            error: error instanceof ApiError ? error.message : '上传失败。',
+          })
+        }
+      })()
+    },
+  })
+  ctx.effect(() => removeUploadRoute, 'group-chat: upload route')
   const removeFileRoute = ctx.webServer.register({
     kind: 'exact',
     path: FILE_PATH,

@@ -2,6 +2,64 @@
 
 All notable changes to this project are documented here.
 
+## v0.12.10
+
+- Add ssh quoting/EOF guidance to normal-bot system prompts and Agent prompts.
+- Tell models to move complex remote commands into a script instead of retrying broken quotes.
+
+## v0.12.9
+
+- Expose each room's `running` and `agentPending` state from the Host.
+- Keep the Agent-running line, live execution log and stop button visible after a client refresh.
+- Treat server-side running state as busy for send/edit/queue decisions.
+
+## v0.12.8
+
+- Fix the “typing” line falling back to the room's first member when only an Agent was mentioned; it now shows a generic sending status until that Agent starts.
+
+## v0.12.7
+
+- Cancel bound Agent sessions with `session.cancel()` when stopping or when an Agent turn times out.
+- Let stop close any running Agent execution log for the room.
+
+## v0.12.6
+
+- Clear a member's bound DSH session when a reload finds its Agent log stuck in `running`.
+- Add a “Reset session” action in the member editor for manual recovery.
+
+## v0.12.5
+
+- Attach every completed Agent log to its corresponding bot message instead of one global stack.
+- Each bot message shows one compact execution-log row; orphan logs attach to the member's last message.
+
+## v0.12.4
+
+- Collapse completed Agent execution logs into one compact row per message/stack.
+- Open the full log list in a dialog; running logs remain expanded.
+
+## v0.12.3
+
+- Raise the per-message limit to 200,000 characters.
+- Raise the per-message prompt slice to 200,000 and the history budget to 400,000 characters.
+
+## v0.12.2
+
+- Raise the user-message limit from 8,000 to 100,000 characters.
+- Show a live character counter in the composer.
+- Let bot and Agent prompts read the full user message; raise the history budget to 200,000 characters.
+
+## v0.12.1
+
+- Paste images/files from the clipboard directly into the composer.
+- Drag and drop files onto the composer to upload them.
+
+## v0.12.0
+
+- Add composer attachment upload for images and files (50 MB each).
+- Show attachments in user bubbles; images preview and files open locally.
+- Persist attachments on user messages and include their absolute paths in normal-bot and Agent prompts.
+- Queued and edited messages retain their attachments.
+
 ## v0.11.0
 
 - Add GitHub release checks with configurable notify / auto-update / off modes.
