@@ -1470,7 +1470,15 @@ const MAX_USER_MESSAGE = 200_000
       const [attachments, setAttachments] = useState([])
       const [uploading, setUploading] = useState(false)
       const fileInputRef = useRef(null)
-      const [queued, setQueued] = useState([])
+      const [queued, setQueued] = useState(() => {
+        try {
+          const raw = window.localStorage.getItem('group-chat-queued')
+          const parsed = raw === null ? [] : JSON.parse(raw)
+          return Array.isArray(parsed) ? parsed : []
+        } catch {
+          return []
+        }
+      })
       const [copiedId, setCopiedId] = useState('')
       const [forkingId, setForkingId] = useState('')
       const [editor, setEditor] = useState(undefined)
@@ -1893,6 +1901,7 @@ const MAX_USER_MESSAGE = 200_000
         optimistic(target, text, attached)
         setTypingNames(responders.filter(member => member !== undefined && member.isAgent !== true).map(member => member.name))
         let settledRoom = target
+        let queuedInstead = false
         try {
           const payload = await api({ action: 'send', groupId: target.id, text, mentions, attachments: attached })
           setData(payload)
@@ -1933,13 +1942,25 @@ const MAX_USER_MESSAGE = 200_000
             settledRoom = settled?.state.groups.find(candidate => candidate.id === target.id) ?? settledRoom
           }
         } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure))
+          const message = failure instanceof Error ? failure.message : String(failure)
+          if (restoreDraft && /正在生成回复|正在生成|Agent 还在执行/.test(message)) {
+            setQueued(current => [...current, {
+              groupId: target.id,
+              text,
+              mentions,
+              attachments: attached,
+            }])
+            queuedInstead = true
+            setError('')
+          } else {
+            setError(message)
+          }
           const payload = await refresh()
           const room = payload?.state.groups.find(candidate => candidate.id === target.id)
           const lastUser = room === undefined
             ? undefined
             : [...room.messages].reverse().find(message => message.role === 'user')
-          if (restoreDraft && lastUser?.text !== text) setDraft(text)
+          if (restoreDraft && !queuedInstead && lastUser?.text !== text) setDraft(text)
         } finally {
           setSending(false)
           setSendingGroupId(undefined)
@@ -2023,7 +2044,15 @@ const MAX_USER_MESSAGE = 200_000
         }
         setQueued(current => current.slice(1))
         void deliver(target, next.text, next.mentions, false, next.attachments ?? [])
-      }, [sending, agentPending.length, queued, data])
+      }, [sending, activeAgentIds.length, serverRunning, queued, data])
+
+      useEffect(() => {
+        try {
+          window.localStorage.setItem('group-chat-queued', JSON.stringify(queued))
+        } catch {
+          // Queue persistence is best effort.
+        }
+      }, [queued])
 
       const removeQueued = index => {
         setQueued(current => current.filter((_item, at) => at !== index))
@@ -2951,7 +2980,7 @@ const MAX_USER_MESSAGE = 200_000
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.13.1' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.13.3' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
           if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }

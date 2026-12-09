@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.13.1).
+ * Host half of the Group chat bundle (v0.13.3).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.13.1'
+const PLUGIN_VERSION = '0.13.3'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
@@ -35,9 +35,6 @@ const EVENTS_PATH = '/group-chat/events'
 
 /** Largest request body accepted by the API, in characters. */
 const MAX_BODY = 1_000_000
-
-/** Largest retained transcript per room. */
-const MAX_MESSAGES = 400
 
 /** Largest number of bots a room may hold. */
 const MAX_MEMBERS = 6
@@ -635,7 +632,7 @@ function normalizeGroup(raw) {
     botMentions: raw.botMentions !== false,
     maxBotTurns: clamp(raw.maxBotTurns, 1, 8, DEFAULT_BOT_TURNS),
     members,
-    messages: messages.slice(-MAX_MESSAGES),
+    messages: messages,
     unread: raw.unread === true,
     createdAt: text(raw.createdAt, 40) || now,
     updatedAt: text(raw.updatedAt, 40) || now,
@@ -1268,7 +1265,6 @@ function appendReply(group, bot, result, messageId) {
     ...result.error === undefined ? {} : { error: true, errorDetail: result.error },
   }
   group.messages.push(message)
-  if (group.messages.length > MAX_MESSAGES) group.messages.splice(0, group.messages.length - MAX_MESSAGES)
   group.updatedAt = new Date().toISOString()
   return message
 }
@@ -1625,9 +1621,6 @@ export function apply(ctx) {
       ...pending.tools.length === 0 ? {} : { tools: pending.tools },
     }
     owner.group.messages.push(message)
-    if (owner.group.messages.length > MAX_MESSAGES) {
-      owner.group.messages.splice(0, owner.group.messages.length - MAX_MESSAGES)
-    }
     owner.group.updatedAt = new Date().toISOString()
     persist()
     broadcast({ type: 'agent-message', groupId: owner.group.id, message })
@@ -2042,9 +2035,6 @@ export function apply(ctx) {
         at: new Date().toISOString(),
       }
       group.messages.push(log)
-      if (group.messages.length > MAX_MESSAGES) {
-        group.messages.splice(0, group.messages.length - MAX_MESSAGES)
-      }
       group.updatedAt = new Date().toISOString()
       persist()
       broadcast({ type: 'agent-log', groupId: group.id, message: log })

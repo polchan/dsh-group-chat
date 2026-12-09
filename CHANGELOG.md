@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here.
 
+## v0.13.3
+
+- Remove the 400-message per-room history cap; all messages are retained in `state.json`.
+- Keep prompt history bounded separately at 400,000 characters.
+
+## v0.13.2
+
+- Persist the local send queue in localStorage so messages sent during a run survive a refresh.
+- When the Host rejects a manual send because the room is still running, enqueue the message instead of dropping the optimistic bubble.
+
 ## v0.13.1
 
 - Fix the route-test helper being scoped inside the panel while the sidebar slot injection referenced it, which broke the group-chat entry.
