@@ -2,6 +2,103 @@
 
 All notable changes to this project are documented here.
 
+## v0.17.5
+
+- Run normal-bot turns in the background: `send` now returns immediately after storing the user message, instead of holding the HTTP request for the whole tool loop. A page reload or five-minute fetch failure no longer aborts the request before the client starts Agent turns.
+- Add a small `setImmediate` yield so the send response reaches the browser before normal-bot stream events; action responses also preserve locally streaming messages.
+- Keep live Agent turns across Host reloads (verified with a running 7-minute turn); add an `agent-status` polling fallback so a missed SSE `agent-end` cannot stall the client.
+- Stop the client delivery loop on panel disposal and suppress the `inactive context` errors that appeared when the plugin was disabled mid-turn.
+- Do not archive a session that still owns a running job; archive failures for active sessions are no longer logged as client errors.
+
+## v0.17.4
+
+- Fix the `bound is not defined` failure path: Agent failures now surface the real error, always send `agent-end`, and no longer leave a running log behind.
+- Create group Agent sessions with `sessions.create({ workspaceId })` so the session is accounted and attached when created; add the Host `attach-agent-session` action to migrate existing ungrouped sessions. The v0.17.3 `insertSessionBefore` path never attached an unaccounted session.
+- Wait for the Host `agent-end` event instead of polling a fixed 10 minutes; the 60-minute safety timeout only stops waiting and never cancels a long task.
+- On Host reload, keep `sessionId`, resume logs whose DSH Agent is still running, and re-attach their workspace; live Agent turns are no longer treated as interrupted or cancelled by the reload.
+- `stop` now cancels the real DSH Agent turn; delete/clear/truncate/update are refused while an Agent turn is tracked.
+- Coalesce state writes (250 ms) and flush on unload; add a 5-second settlement check for resumed logs.
+- Fix workspace clearing, `defaultRoot` loss after action responses, `group-unread` SSE updates, cross-room approval popups, queue items lost on a 409, duplicate question notifications, missing question session targets, and repeated notification activation for the same target.
+- Add `test/host.test.js` and the `npm test` script; docs now match the current behavior.
+
+## v0.17.3
+
+- Attach group-owned sessions to the group workspace with `insertSessionBefore` before archiving.
+- Fix sessions created before workspace registration remaining in the ungrouped list.
+
+## v0.17.2
+
+- Clear historical failed execution logs for a member when replacing its old subagent session.
+
+## v0.17.1
+
+- Inject `cancelAgentTurn` into the panel; its absence caused `cancelAgentTurn is not defined` in the Agent failure path.
+- Narrow the auth-failure classifier so sandbox `permission denied`/403 tool errors are not labelled as provider API-key failures.
+
+## v0.17.0
+
+- Add a per-room `autoApprove` setting in group settings.
+- When enabled, group Agent approval requests resolve `allowed-once` immediately instead of showing a prompt.
+
+## v0.16.6
+
+- Never await workspace registration inside the archive helper; an existing group session could hang there before the Agent ever started.
+
+## v0.16.5
+
+- Stop awaiting workspace registration before creating a group Agent session; it must never block session creation.
+
+## v0.16.4
+
+- Add client runtime/unhandled-rejection reporting to `~/.dsh/group-chat/client-error.log`.
+- Report group delivery failures there for diagnosis.
+
+## v0.16.3
+
+- Detect persisted subagent-origin sessions through `sessionPersistence.stat` even when they are no longer live, so the next group turn replaces them instead of failing with “owned by subagent routing”.
+
+## v0.16.2
+
+- Raise the normal-bot tool-call round budget from 32 to 100.
+- Explain that Agent members are governed by the DSH Agent loop instead.
+
+## v0.16.1
+
+- Revert group Agent sessions to ordinary root sessions; subagent sessions are owned by subagent routing and the normal session API rejects them.
+- Register the group workspace before creating/binding sessions, then archive turns so they leave the ungrouped list.
+- Detect old subagent sessions and replace them with a normal workspace session.
+
+## v0.16.0
+
+- Create group Agent sessions through the Host agent factory with `origin: 'subagent'`, so the workspace tree hides them instead of listing them under ungrouped.
+- Set provider/model at creation via `agentOptions`.
+- Detect and replace old root group sessions on the next turn.
+
+## v0.15.1
+
+- Pass `archiveAgentSession` into the panel through slot injection; fixing the panel crash and disappearing group-chat UI.
+
+## v0.15.0
+
+- Archive group-owned Agent sessions before/after turns so they no longer appear as ungrouped sessions in the sidebar.
+- Archive existing bound sessions when a room loads.
+- Register the group approval answerer with `prepend: true`, ahead of native UI answerers.
+
+## v0.14.2
+
+- Classify HTTP 400 / `invalid_request_error` / `REQ-1001` as “request parameters rejected” with tool-schema guidance.
+
+## v0.14.1
+
+- Bind each Agent execution log to the DSH turn number captured at `turn/start`.
+- Ignore `turn/end` events from other turns, so queued/previous turns no longer close the wrong log.
+
+## v0.14.0
+
+- Intercept `approval/request` for group-owned Agent sessions and broadcast it to the group panel.
+- Add a modal with allow-once / reject / cancel; answers resolve the pending approval.
+- Show pending approvals after a refresh via room state; stop cancels them.
+
 ## v0.13.3
 
 - Remove the 400-message per-room history cap; all messages are retained in `state.json`.

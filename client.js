@@ -7,7 +7,8 @@ window.__ModuleLoader__.load({
 
     const NS = 'groupChat'
     const PANEL_ID = 'group-chat'
-const MAX_USER_MESSAGE = 200_000
+    const MAX_USER_MESSAGE = 200_000
+    const AGENT_WAIT_TIMEOUT_MS = 60 * 60 * 1000
     const API = '/group-chat/api'
 
     /** Classify provider/model failures for the UI. */
@@ -18,10 +19,13 @@ const MAX_USER_MESSAGE = 200_000
       if (/model_not_found|no available channel|model.*not found|unknown model/.test(lower)) {
         return result('模型通道不可用', '当前 provider 没有可用通道提供这个模型；请换模型/provider，或稍后重试。')
       }
+      if (/invalid_request|req-1001|bad request|invalid request|"code":400/.test(lower)) {
+        return result('请求参数被上游拒绝', '通道可能正常，但这次请求体不被接受；常见于工具 schema、模型参数或消息格式不兼容。可先关闭工具/换模型或 provider，并把原始错误交给上游。')
+      }
       if (/upstream_error|站点出错|bad gateway|502|503|504/.test(lower)) {
         return result('上游站点错误', '上游 provider 暂时失败；重试或换 provider；持续出现请联系上游并提供请求 ID。')
       }
-      if (/invalid api key|unauthorized|authentication|401|permission denied|forbidden|403/.test(lower)) {
+      if (/invalid api key|incorrect api key|invalid_api_key|unauthorized|authentication_error|authentication failed|401/.test(lower)) {
         return result('认证失败', 'API key、账号权限或 provider 配置无效；请在 DSH 设置里检查凭据。')
       }
       if (/rate.?limit|too many requests|429|quota|额度|余额/.test(lower)) {
@@ -127,6 +131,8 @@ const MAX_USER_MESSAGE = 200_000
       allowShellHint: '允许 Bot 在工作目录运行 PowerShell；风险较高，默认关闭。',
       botMentions: '允许机器人互相 @',
       botMentionsHint: '机器人回复里 @ 其他成员时，对方会自动接话。',
+      autoApprove: '自动审批',
+      autoApproveHint: '开启后群内 Agent 的审批请求自动允许一次，不再弹窗。仅在你信任当前群任务时使用。',
       maxBotTurns: '连续回复上限',
       maxBotTurnsHint: '一条用户消息最多触发多少条机器人回复（每个成员至少按自己的轮数执行）。',
       replyRounds: '回复轮数',
@@ -146,6 +152,10 @@ const MAX_USER_MESSAGE = 200_000
       testRouteHint: '发一次最小模型请求，检测 provider/model 是否可用。',
       routeAvailable: '通道可用',
       routeMissing: '未选择完整的 provider 和模型',
+      approvalTitle: 'Agent 请求审批',
+      approvalWants: '请求使用工具',
+      approvalAllow: '允许一次',
+      approvalReject: '拒绝',
       agentRunning: 'Agent 正在执行',
       agentError: 'Agent 启动失败',
       review: '请群友检查',
@@ -270,6 +280,8 @@ const MAX_USER_MESSAGE = 200_000
       allowShellHint: 'Let bots run PowerShell in the workspace. Higher risk; off by default.',
       botMentions: 'Allow bot-to-bot @',
       botMentionsHint: 'When a bot @mentions another member, that member continues the discussion.',
+      autoApprove: 'Auto-approve',
+      autoApproveHint: 'Automatically allow one-shot approval requests from group Agents instead of showing a prompt. Use only for trusted group tasks.',
       maxBotTurns: 'Reply cap',
       maxBotTurnsHint: 'Maximum bot turns per user message; each member gets at least its own reply rounds.',
       replyRounds: 'Reply rounds',
@@ -289,6 +301,10 @@ const MAX_USER_MESSAGE = 200_000
       testRouteHint: 'Send one minimal model request to check whether this provider/model works.',
       routeAvailable: 'Route available',
       routeMissing: 'Provider and model are not both selected',
+      approvalTitle: 'Agent approval required',
+      approvalWants: 'wants to use',
+      approvalAllow: 'Allow once',
+      approvalReject: 'Reject',
       agentRunning: 'Agent is running',
       agentError: 'Agent failed to start',
       review: 'Ask the room to review',
@@ -345,63 +361,17 @@ const MAX_USER_MESSAGE = 200_000
       return payload
     }
 
+    /** Report a client runtime failure to the Host diagnostic log. */
+    function reportClientError(message) {
+      const line = String(message ?? '').slice(0, 1800)
+      if (line.length === 0) return
+      void api({ action: 'client-error', message: line }).catch(() => {})
+    }
+
     /** Test one provider/model route from the settings page. */
     async function testRoute(provider, model) {
       const payload = await api({ action: 'test-route', provider, model })
       return payload.result
-    }
-
-    /** Paint a dot directly on the sidebar entry; the slot may be memoized by the host. */
-    const SIDEBAR_DOT_CLASS = 'gc-sidebar-dom-unread'
-    const SIDEBAR_UNREAD_CLASS = 'gc-sidebar-has-unread'
-    let sidebarDotEpoch = 0
-    function clearSidebarDot() {
-      sidebarDotEpoch += 1
-      document.querySelectorAll(`.${SIDEBAR_DOT_CLASS}`).forEach(node => node.remove())
-      document.querySelectorAll('.gc-sidebar-label-dot').forEach(node => node.remove())
-      document.querySelectorAll(`.${SIDEBAR_UNREAD_CLASS}`).forEach(node => node.classList.remove(SIDEBAR_UNREAD_CLASS))
-      document.querySelectorAll('.gc-sidebar-has-label').forEach(node => node.classList.remove('gc-sidebar-has-label'))
-    }
-    function paintSidebarDot() {
-      const label = t('panel')
-      const paintLabel = button => {
-        const labelNode = [...button.querySelectorAll('span')].find(node =>
-          node.querySelector('svg') === null && node.textContent.trim() === label)
-        if (labelNode === undefined) return false
-        button.classList.add('gc-sidebar-has-label')
-        if (button.dataset.gcUnreadBound !== '1') {
-          button.dataset.gcUnreadBound = '1'
-          button.addEventListener('click', () => clearSidebarDot(), true)
-        }
-        if (button.querySelector('.gc-sidebar-label-dot') === null) {
-          const dot = document.createElement('span')
-          dot.className = 'gc-sidebar-label-dot'
-          dot.setAttribute('aria-label', t('unread'))
-          labelNode.insertAdjacentElement('afterend', dot)
-        }
-        return true
-      }
-      for (const button of document.querySelectorAll('button')) {
-        if (paintLabel(button) === true) return
-      }
-      const paintIcon = button => {
-        if (button === null || button === undefined) return false
-        button.classList.add(SIDEBAR_UNREAD_CLASS)
-        if (button.dataset.gcUnreadBound !== '1') {
-          button.dataset.gcUnreadBound = '1'
-          button.addEventListener('click', () => clearSidebarDot(), true)
-        }
-        return true
-      }
-      const iconPath = document.querySelector('svg path[d^="M21 11.5"]')
-      if (iconPath !== null) paintIcon(iconPath.closest('button'))
-    }
-    function paintSidebarDotSoon() {
-      const epoch = ++sidebarDotEpoch
-      paintSidebarDot()
-      setTimeout(() => { if (epoch === sidebarDotEpoch) paintSidebarDot() }, 400)
-      setTimeout(() => { if (epoch === sidebarDotEpoch) paintSidebarDot() }, 1200)
-      setTimeout(() => { if (epoch === sidebarDotEpoch) clearSidebarDot() }, 30_000)
     }
 
     /** Copy text with a fallback for hosts without the async clipboard API. */
@@ -532,7 +502,10 @@ const MAX_USER_MESSAGE = 200_000
       let changed = false
       const groups = data.state.groups.map(group => {
         if (group.id !== event.groupId) return group
-        if (event.type === 'group-unread') return { ...group, unread: true }
+        if (event.type === 'group-unread') {
+          changed = true
+          return { ...group, unread: true }
+        }
         const messages = Array.isArray(group.messages) ? group.messages : []
         if (event.type === 'agent-stream' && event.messageId !== undefined) {
           const index = messages.findIndex(message => message.id === event.messageId)
@@ -896,7 +869,7 @@ const MAX_USER_MESSAGE = 200_000
       const save = async () => {
         if (saving || busy) return
         setError('')
-        if ((models ?? []).length === 0) {
+        if (!editing && (models ?? []).length === 0) {
           setError(t('noModels'))
           return
         }
@@ -918,6 +891,7 @@ const MAX_USER_MESSAGE = 200_000
             toolsEnabled: draft.toolsEnabled !== false,
             allowShell: draft.allowShell === true,
             botMentions: draft.botMentions !== false,
+            autoApprove: draft.autoApprove === true,
             maxBotTurns: draft.maxBotTurns ?? 3,
             members: draft.members.map(member => ({
               ...member,
@@ -955,7 +929,7 @@ const MAX_USER_MESSAGE = 200_000
           h('button', {
             type: 'button',
             className: 'gc-btn gc-btn-primary',
-            disabled: saving || busy || (models ?? []).length === 0,
+            disabled: saving || busy || (!editing && (models ?? []).length === 0),
             onClick: () => { void save() },
           }, editing ? t('save') : t('create')),
         ),
@@ -1045,6 +1019,12 @@ const MAX_USER_MESSAGE = 200_000
               hint: t('botMentionsHint'),
               checked: draft.botMentions !== false,
               onChange: checked => update({ botMentions: checked }),
+            }),
+            h(ToggleRow, {
+              label: t('autoApprove'),
+              hint: t('autoApproveHint'),
+              checked: draft.autoApprove === true,
+              onChange: checked => update({ autoApprove: checked }),
             }),
           ),
           h('label', { className: 'gc-field' },
@@ -1457,6 +1437,12 @@ const MAX_USER_MESSAGE = 200_000
     /** The whole panel: room list, transcript, composer and settings. */
     function GroupChatPanel(props) {
       const t = props.t
+      const archiveSession = typeof props.archiveAgentSession === 'function'
+        ? props.archiveAgentSession
+        : async () => {}
+      const cancelAgent = typeof props.cancelAgentTurn === 'function'
+        ? props.cancelAgentTurn
+        : async () => {}
       const [data, setData] = useState(undefined)
       const [selectedId, setSelectedId] = useState(undefined)
       const [loading, setLoading] = useState(true)
@@ -1487,6 +1473,7 @@ const MAX_USER_MESSAGE = 200_000
       const [errorDetail, setErrorDetail] = useState(undefined)
       const [failedOpen, setFailedOpen] = useState(false)
       const [logsModal, setLogsModal] = useState(undefined)
+      const [liveApprovals, setLiveApprovals] = useState([])
       const [previewImage, setPreviewImage] = useState(undefined)
       const [fileMenu, setFileMenu] = useState(undefined)
       const [updateOpen, setUpdateOpen] = useState(false)
@@ -1494,6 +1481,24 @@ const MAX_USER_MESSAGE = 200_000
       const inputRef = useRef(null)
       const stopRequested = useRef(false)
       const agentWaiters = useRef(new Map())
+      const disposedRef = useRef(false)
+
+      useEffect(() => {
+        disposedRef.current = false
+        return () => {
+          disposedRef.current = true
+          stopRequested.current = true
+          for (const waiter of agentWaiters.current.values()) {
+            clearTimeout(waiter.timeout)
+            try {
+              waiter.reject(new Error('群聊面板已关闭'))
+            } catch {
+              // The waiting turn is already settled.
+            }
+          }
+          agentWaiters.current.clear()
+        }
+      }, [])
 
       const models = data?.models ?? []
       const update = data?.state?.update
@@ -1504,6 +1509,10 @@ const MAX_USER_MESSAGE = 200_000
         : []
       const activeAgentIds = [...new Set([...agentPending, ...serverAgentPending])]
       const serverRunning = group?.running === true
+      const approvals = [...(group?.approvals ?? []), ...liveApprovals]
+        .filter(item => group !== undefined && (item.groupId === undefined || item.groupId === group.id))
+        .filter((item, index, list) => list.findIndex(candidate => candidate.id === item.id) === index)
+
       const isFailedLog = message => (message.agentLog === true || message.role === 'log')
         && (message.status === 'error' || String(message.text ?? '').includes('执行中断或失败'))
       const logsForMessage = new Map()
@@ -1601,6 +1610,34 @@ const MAX_USER_MESSAGE = 200_000
         }
       }, [])
 
+      /** Merge one action response into the panel data without losing fields the action omits. */
+      const applyPayload = useCallback(payload => {
+        if (payload?.state === undefined) return
+        setData(current => {
+          if (current === undefined) return payload
+          const previousGroups = current.state?.groups ?? []
+          const groups = (payload.state.groups ?? []).map(next => {
+            const previous = previousGroups.find(candidate => candidate.id === next.id)
+            if (previous === undefined) return next
+            const nextMessages = Array.isArray(next.messages) ? next.messages : []
+            const streaming = (Array.isArray(previous.messages) ? previous.messages : [])
+              .filter(message => message.streaming === true && !nextMessages.some(item => item.id === message.id))
+            if (streaming.length === 0) return next
+            const messages = [...nextMessages, ...streaming]
+              .sort((left, right) => String(left.at ?? '').localeCompare(String(right.at ?? '')))
+            return { ...next, messages }
+          })
+          return {
+            ...current,
+            state: { ...payload.state, groups },
+            models: payload.models ?? current.models,
+            defaultRoot: payload.defaultRoot ?? current.defaultRoot,
+            clientReady: payload.clientReady ?? current.clientReady,
+            version: payload.version ?? current.version,
+          }
+        })
+      }, [])
+
       useEffect(() => { void refresh() }, [refresh])
 
       useEffect(() => {
@@ -1636,14 +1673,26 @@ const MAX_USER_MESSAGE = 200_000
                 state: { ...current.state, update: payload.update },
               })
             }
+            if (payload.type === 'approval-request' && payload.approval !== undefined) {
+              setLiveApprovals(current => [...current.filter(item => item.id !== payload.approval.id), payload.approval])
+            }
+            if (payload.type === 'approval-resolved' && payload.id !== undefined) {
+              setLiveApprovals(current => current.filter(item => item.id !== payload.id))
+              void refresh()
+            }
             if (payload.type === 'agent-end' && payload.memberId !== undefined) {
               const waiter = agentWaiters.current.get(payload.memberId)
-              if (waiter !== undefined) {
-                clearTimeout(waiter.timeout)
-                agentWaiters.current.delete(payload.memberId)
-                waiter.resolve()
+              const matches = waiter === undefined
+                || payload.sessionId === undefined
+                || waiter.sessionId === payload.sessionId
+              if (matches) {
+                if (waiter !== undefined) {
+                  clearTimeout(waiter.timeout)
+                  agentWaiters.current.delete(payload.memberId)
+                  waiter.resolve()
+                }
+                setAgentPending(current => current.filter(id => id !== payload.memberId))
               }
-              setAgentPending(current => current.filter(id => id !== payload.memberId))
               void refresh()
             }
             setData(current => applyStreamEvent(current, payload))
@@ -1729,9 +1778,20 @@ const MAX_USER_MESSAGE = 200_000
         if (!window.confirm(t('editMessageConfirm'))) return
         try {
           const payload = await api({ action: 'truncate', groupId: group.id, messageId: message.id })
-          if (payload?.state !== undefined) setData(payload)
+          applyPayload(payload)
           setDraft(message.text ?? '')
           inputRef.current?.focus()
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+
+      /** Answer one Agent approval request from the group panel. */
+      const decideApproval = async (approval, outcome) => {
+        try {
+          await api({ action: 'approval-decision', id: approval.id, outcome })
+          setLiveApprovals(current => current.filter(item => item.id !== approval.id))
+          await refresh()
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         }
@@ -1747,7 +1807,7 @@ const MAX_USER_MESSAGE = 200_000
       const saveUpdateMode = async mode => {
         try {
           const payload = await api({ action: 'set-update-mode', mode })
-          setData(payload)
+          applyPayload(payload)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         }
@@ -1757,7 +1817,7 @@ const MAX_USER_MESSAGE = 200_000
       const checkUpdate = async () => {
         try {
           const payload = await api({ action: 'check-update' })
-          setData(payload)
+          applyPayload(payload)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         }
@@ -1767,7 +1827,7 @@ const MAX_USER_MESSAGE = 200_000
       const installUpdate = async () => {
         try {
           const payload = await api({ action: 'apply-update' })
-          setData(payload)
+          applyPayload(payload)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         }
@@ -1784,7 +1844,7 @@ const MAX_USER_MESSAGE = 200_000
               : candidate),
           },
         })
-        void api({ action: 'read', groupId }).then(payload => setData(payload)).catch(() => {})
+        void api({ action: 'read', groupId }).then(payload => applyPayload(payload)).catch(() => {})
       }
 
       /** Select a room and mark it read. */
@@ -1816,34 +1876,61 @@ const MAX_USER_MESSAGE = 200_000
         })
       }
 
-      /** Resolve when the Host reports the Agent's turn ended. */
-      const waitForAgentEnd = memberId => new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          agentWaiters.current.delete(memberId)
-          reject(new Error('Agent 执行超时（10 分钟）'))
-        }, 10 * 60 * 1000)
-        agentWaiters.current.set(memberId, { resolve, reject, timeout })
-      })
-
-      /** Poll the authoritative room until this Agent's turn has visibly settled. */
-      const waitForAgentCompletion = async (groupId, memberId) => {
-        const deadline = Date.now() + 10 * 60 * 1000
-        while (Date.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 1000))
+      /**
+       * Resolve when the Host reports this Agent's turn ended. A state check
+       * covers an end event that raced the waiter registration; the long
+       * timeout only stops waiting and never cancels the DSH session.
+       */
+      const waitForAgentCompletion = async (groupId, memberId, sessionId, fallbackRoom) => {
+        const settledRoom = async () => {
           const payload = await refresh().catch(() => undefined)
           const room = payload?.state.groups.find(candidate => candidate.id === groupId)
-          if (room === undefined) continue
+          if (room === undefined) return undefined
           const logs = room.messages.filter(message => message.agentLog === true && message.memberId === memberId)
           const log = logs[logs.length - 1]
-          if (log === undefined) continue
-          const final = [...room.messages].reverse().find(message =>
-            message.role === 'bot'
-            && message.agentLog !== true
-            && message.memberId === memberId
-            && String(message.at) >= String(log.at))
-          if (log.status !== 'running' && (final !== undefined || log.status === 'error')) return room
+          return log !== undefined && log.status !== 'running' ? room : undefined
         }
-        throw new Error('Agent 执行超时（10 分钟）')
+        const ended = new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            agentWaiters.current.delete(memberId)
+            const error = new Error('Agent 执行超过 60 分钟，已停止等待；任务可能仍在 DSH 会话中继续。')
+            error.code = 'AGENT_WAIT_TIMEOUT'
+            reject(error)
+          }, AGENT_WAIT_TIMEOUT_MS)
+          agentWaiters.current.set(memberId, { resolve, reject, timeout, sessionId })
+        })
+        let active = true
+        const polled = (async () => {
+          while (active) {
+            await new Promise(resolve => setTimeout(resolve, 2000))
+            if (!active) return undefined
+            const state = await api({
+              action: 'agent-status',
+              groupId,
+              memberId,
+              sessionId,
+            }).catch(() => undefined)
+            if (state !== undefined && state.status !== 'running') return state
+          }
+          return undefined
+        })()
+        try {
+          const already = await settledRoom()
+          if (already !== undefined) return already
+          await Promise.race([ended, polled])
+          const settled = await settledRoom()
+          if (settled !== undefined) return settled
+          // Host persistence is debounced; give the final log write one beat.
+          await new Promise(resolve => setTimeout(resolve, 350))
+          return (await settledRoom()) ?? fallbackRoom
+        } finally {
+          active = false
+          const waiter = agentWaiters.current.get(memberId)
+          if (waiter !== undefined) {
+            clearTimeout(waiter.timeout)
+            agentWaiters.current.delete(memberId)
+          }
+        }
       }
 
       /** Windows/Electron notification when every bot in this turn has settled. */
@@ -1879,6 +1966,7 @@ const MAX_USER_MESSAGE = 200_000
       }
 
       const deliver = async (target, text, mentions, restoreDraft, attached = []) => {
+        if (disposedRef.current) return
         const responders = mentions.length > 0
           ? target.members.filter(member => mentions.includes(member.id))
           : target.mode === 'all'
@@ -1904,36 +1992,54 @@ const MAX_USER_MESSAGE = 200_000
         let queuedInstead = false
         try {
           const payload = await api({ action: 'send', groupId: target.id, text, mentions, attachments: attached })
-          setData(payload)
+          applyPayload(payload)
           const room = payload.state.groups.find(candidate => candidate.id === target.id)
           if (room !== undefined) {
             settledRoom = room
             let currentRoom = room
             for (const member of agentTurns) {
-              if (stopRequested.current) break
+              if (stopRequested.current || disposedRef.current) break
               setAgentPending(current => current.includes(member.id) ? current : [...current, member.id])
+              let bound
+              let liveMember = member
               try {
                 const latest = await refresh()
                 currentRoom = latest?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
-                const liveMember = currentRoom.members.find(candidate => candidate.id === member.id) ?? member
-                const bound = await props.ensureAgentSession(currentRoom, liveMember)
+                liveMember = currentRoom.members.find(candidate => candidate.id === member.id) ?? member
+                if (typeof props.ensureAgentSession !== 'function' || typeof props.runAgentTurn !== 'function') {
+                  throw new Error('Agent 运行时未就绪，请刷新页面后重试。')
+                }
+                bound = await props.ensureAgentSession(currentRoom, liveMember)
                 if (bound.payload !== undefined) {
-                  setData(current => current === undefined ? current : {
-                    ...current,
-                    state: bound.payload.state,
-                    models: bound.payload.models ?? current.models,
-                  })
+                  applyPayload(bound.payload)
                   currentRoom = bound.payload.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
                 }
                 const prompt = buildAgentPrompt(currentRoom, liveMember)
                 await props.runAgentTurn(currentRoom, liveMember, bound.sessionId, prompt)
-                currentRoom = await waitForAgentCompletion(target.id, member.id)
+                currentRoom = await waitForAgentCompletion(target.id, member.id, bound.sessionId, currentRoom)
+                await archiveSession(bound.sessionId)
                 const after = await refresh()
                 currentRoom = after?.state.groups.find(candidate => candidate.id === target.id) ?? currentRoom
               } catch (failure) {
-                setError(failure instanceof Error ? failure.message : String(failure))
-                await cancelAgentTurn(bound.sessionId)
-                await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId: bound.sessionId, detail: failure instanceof Error ? failure.message : String(failure) }).catch(() => {})
+                const message = failure instanceof Error ? failure.message : String(failure)
+                const sessionId = bound?.sessionId ?? liveMember.sessionId ?? ''
+                if (disposedRef.current) {
+                  await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId, detail: message }).catch(() => {})
+                  break
+                }
+                if (failure?.code === 'AGENT_WAIT_TIMEOUT') {
+                  setError(message)
+                  break
+                }
+                if (!stopRequested.current) {
+                  setError(message)
+                  reportClientError(`agent turn failed (${member.name ?? member.id}): ${message}`)
+                }
+                if (sessionId.length > 0) {
+                  await cancelAgent(sessionId)
+                  await archiveSession(sessionId)
+                }
+                await api({ action: 'agent-end', groupId: target.id, memberId: member.id, sessionId, detail: message }).catch(() => {})
               } finally {
                 setAgentPending(current => current.filter(id => id !== member.id))
               }
@@ -1943,7 +2049,8 @@ const MAX_USER_MESSAGE = 200_000
           }
         } catch (failure) {
           const message = failure instanceof Error ? failure.message : String(failure)
-          if (restoreDraft && /正在生成回复|正在生成|Agent 还在执行/.test(message)) {
+          const busy = /正在生成回复|正在生成|Agent 还在执行/.test(message)
+          if (busy) {
             setQueued(current => [...current, {
               groupId: target.id,
               text,
@@ -1953,6 +2060,7 @@ const MAX_USER_MESSAGE = 200_000
             queuedInstead = true
             setError('')
           } else {
+            reportClientError(`deliver: ${message}`)
             setError(message)
           }
           const payload = await refresh()
@@ -2094,7 +2202,7 @@ const MAX_USER_MESSAGE = 200_000
         setError('')
         try {
           const payload = await api({ action: 'fork-group', groupId: group.id, messageId: message.id })
-          setData(payload)
+          applyPayload(payload)
           setSelectedId(payload.groupId)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
@@ -2106,13 +2214,13 @@ const MAX_USER_MESSAGE = 200_000
       const stop = async () => {
         if (group === undefined) return
         stopRequested.current = true
-        for (const memberId of agentPending) {
+        for (const memberId of activeAgentIds) {
           const member = group.members.find(candidate => candidate.id === memberId)
-          if (member?.sessionId) void cancelAgentTurn(member.sessionId)
+          if (member?.sessionId) void cancelAgent(member.sessionId)
         }
         try {
           const payload = await api({ action: 'stop', groupId: group.id })
-          if (payload?.state !== undefined) setData(payload)
+          applyPayload(payload)
         } catch (failure) {
           setError(failure instanceof Error ? failure.message : String(failure))
         } finally {
@@ -2150,6 +2258,7 @@ const MAX_USER_MESSAGE = 200_000
             toolsEnabled: true,
             allowShell: false,
             botMentions: true,
+            autoApprove: false,
             maxBotTurns: 3,
             members: [
               {
@@ -2188,6 +2297,7 @@ const MAX_USER_MESSAGE = 200_000
             toolsEnabled: group.toolsEnabled !== false,
             allowShell: group.allowShell === true,
             botMentions: group.botMentions !== false,
+            autoApprove: group.autoApprove === true,
             maxBotTurns: group.maxBotTurns ?? 3,
             members: group.members.map(member => ({ ...member })),
           },
@@ -2201,7 +2311,7 @@ const MAX_USER_MESSAGE = 200_000
           const payload = editor.mode === 'create'
             ? await api({ action: 'create', group: input })
             : await api({ action: 'update', groupId: editor.initial.id, group: input })
-          setData(payload)
+          applyPayload(payload)
           setSelectedId(payload.groupId)
           setEditor(undefined)
         } catch (failure) {
@@ -2216,7 +2326,7 @@ const MAX_USER_MESSAGE = 200_000
         setBusyAction('delete')
         try {
           const payload = await api({ action: 'delete', groupId: group.id })
-          setData(payload)
+          applyPayload(payload)
           setSelectedId(payload.state.groups[0]?.id)
           setEditor(undefined)
         } catch (failure) {
@@ -2231,7 +2341,7 @@ const MAX_USER_MESSAGE = 200_000
         setBusyAction('clear')
         try {
           const payload = await api({ action: 'clear', groupId: group.id })
-          setData(payload)
+          applyPayload(payload)
         } catch (failure) {
           setEditorError(failure instanceof Error ? failure.message : String(failure))
         } finally {
@@ -2557,6 +2667,22 @@ const MAX_USER_MESSAGE = 200_000
               ),
             ),
         ),
+        approvals.length > 0 ? h(Modal, {
+          t,
+          title: t('approvalTitle'),
+          onClose: () => { void decideApproval(approvals[0], 'cancelled') },
+        }, h('div', { className: 'gc-approval-body' },
+          h('p', { className: 'gc-approval-line' },
+            `${approvals[0].memberName ?? ''} ${t('approvalWants')} `,
+            h('strong', {}, approvals[0].toolName ?? ''),
+          ),
+          approvals[0].reason ? h('pre', { className: 'gc-approval-reason' }, approvals[0].reason) : undefined,
+          h('div', { className: 'gc-approval-actions' },
+            h('button', { type: 'button', className: 'gc-btn gc-btn-primary', onClick: () => { void decideApproval(approvals[0], 'allowed-once') } }, t('approvalAllow')),
+            h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void decideApproval(approvals[0], 'rejected') } }, t('approvalReject')),
+            h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', onClick: () => { void decideApproval(approvals[0], 'cancelled') } }, t('cancel')),
+          ),
+        )) : undefined,
         updateOpen ? h(Modal, {
           t,
           title: t('updateTitle'),
@@ -2731,6 +2857,10 @@ const MAX_USER_MESSAGE = 200_000
       .gc-update-option strong { font-size: 12px; }
       .gc-update-option small { color: var(--dsw-alias-label-tertiary, #8a8f98); font-size: 10px; line-height: 1.5; }
       .gc-update-actions { display: flex; gap: 8px; justify-content: flex-end; padding-top: 4px; }
+      .gc-approval-body { display: flex; flex-direction: column; gap: 10px; }
+      .gc-approval-line { margin: 0; font-size: 13px; line-height: 1.5; }
+      .gc-approval-reason { margin: 0; max-height: 260px; overflow: auto; padding: 9px 10px; border-radius: 7px; background: #fffbeb; color: #92400e; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .gc-approval-actions { display: flex; gap: 8px; justify-content: flex-end; }
       .gc-fail-chip { display: inline-flex; align-items: center; gap: 3px; padding: 4px 8px; border: 1px solid #fecaca; border-radius: 999px; background: #fef2f2; color: #b91c1c; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; white-space: nowrap; }
       .gc-fail-chip:hover { background: #fee2e2; }
       .gc-failed-modal-body { max-height: 60vh; padding: 0; }
@@ -2950,14 +3080,14 @@ const MAX_USER_MESSAGE = 200_000
         .gc-member-row { grid-template-columns: 56px 1fr; }
         .gc-field-model { grid-column: 1 / -1; }
         .gc-member-actions { grid-column: 1 / -1; justify-content: flex-end; }
+        .gc-mode-grid { grid-template-columns: 1fr; }
+        .gc-msg-main { max-width: 88%; }
+      }
       .gc-chip-route-ok { border-color: #22c55e; color: #15803d; background: #f0fdf4; }
       .gc-route-result { margin-top: 6px; padding: 7px 9px; border-radius: 7px; font-size: 11px; line-height: 1.5; }
       .gc-route-result-ok { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
       .gc-route-result-error { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
       .gc-route-raw { display: block; margin-top: 3px; opacity: .75; font-size: 10px; overflow-wrap: anywhere; }
-        .gc-mode-grid { grid-template-columns: 1fr; }
-        .gc-msg-main { max-width: 88%; }
-      }
     `
 
     return {
@@ -2965,6 +3095,12 @@ const MAX_USER_MESSAGE = 200_000
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'group-chat: dictionaries')
         const t = ctx.locale.bind(NS)
+        window.addEventListener('error', event => {
+          reportClientError(`window.error: ${event.message ?? ''}\n${event.error?.stack ?? ''}`)
+        })
+        window.addEventListener('unhandledrejection', event => {
+          reportClientError(`unhandledrejection: ${event.reason?.stack ?? event.reason ?? ''}`)
+        })
         const openExternal = url => {
           try {
             if (ctx.get('sidebarRightTabs')?.get('browser') !== undefined) {
@@ -2980,11 +3116,36 @@ const MAX_USER_MESSAGE = 200_000
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.13.3' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.17.5' }).catch(() => {})
         /** Create and bind a real DSH session for one Agent member. */
         async function ensureAgentSession(group, member) {
-          if (member.sessionId) return { sessionId: member.sessionId, payload: undefined }
-          const sessionId = await ctx.sessions.create(group.workspace ? { cwd: group.workspace } : {})
+          let replaceSubagent = false
+          if (member.sessionId) {
+            const origin = await api({ action: 'agent-session-origin', sessionId: member.sessionId })
+            if (origin.exists === false) {
+              // The stored DSH session is gone; create a fresh one below.
+              replaceSubagent = false
+            } else if (origin.subagent === true) {
+              replaceSubagent = true
+            } else {
+              const attached = await api({
+                action: 'attach-agent-session',
+                groupId: group.id,
+                memberId: member.id,
+                sessionId: member.sessionId,
+              }).catch(error => ({ ok: false, error }))
+              if (attached.ok !== true) {
+                const detail = attached.error instanceof Error ? attached.error.message : String(attached.error ?? 'unknown')
+                reportClientError(`attach-agent-session: ${detail}`)
+              }
+              return { sessionId: member.sessionId, payload: undefined }
+            }
+          }
+          let workspace
+          if (group.workspace) {
+            workspace = await ctx.workspaces.create({ path: group.workspace })
+          }
+          const sessionId = await ctx.sessions.create(workspace ? { workspaceId: workspace.workspaceId } : {})
           if (member.provider && member.model) {
             try {
               await ctx.remote.session.selectModel({
@@ -2997,13 +3158,28 @@ const MAX_USER_MESSAGE = 200_000
             }
           }
           const payload = await api({ action: 'bind-agent-session', groupId: group.id, memberId: member.id, sessionId })
-          try {
-            await ctx.workspaces.archiveSession(sessionId)
-          } catch {
-            // The next turn still unarchives explicitly.
+          if (replaceSubagent) {
+            await api({ action: 'clear-agent-logs', groupId: group.id, memberId: member.id }).catch(() => {})
           }
+          await archiveAgentSession(sessionId)
           return { sessionId, payload }
         }
+
+        /** Hide a group-owned Agent session from the normal workspace sidebar. */
+        async function archiveAgentSession(sessionId) {
+          if (!sessionId) return
+          try {
+            await ctx.workspaces.archiveSession(sessionId)
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            // A session with a running job cannot be archived; it will be
+            // archived on its next idle turn instead.
+            if (!detail.includes('workspace/session-active')) {
+              reportClientError(`archive-agent-session: ${detail}`)
+            }
+          }
+        }
+
         /** Cancel a running turn in a bound Agent session. */
         async function cancelAgentTurn(sessionId) {
           if (!sessionId) return
@@ -3017,7 +3193,8 @@ const MAX_USER_MESSAGE = 200_000
         }
 
         /** Ask one bound Agent session to run a group turn. */
-        async function runAgentTurn(group, member, sessionId, prompt) {          try {
+        async function runAgentTurn(group, member, sessionId, prompt) {
+          try {
             await ctx.workspaces.unarchiveSession(sessionId)
           } catch {
             // A session that is not archived rejects this harmless call.
@@ -3069,7 +3246,7 @@ const MAX_USER_MESSAGE = 200_000
         ctx.slots.inject('main', () => ctx.slots.register({          name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory, openExternal, testRoute }),
+          inject: () => ({ t, ensureAgentSession, runAgentTurn, pickDirectory, openExternal, testRoute, archiveAgentSession, cancelAgentTurn }),
         }, GroupChatPanel))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',

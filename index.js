@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.13.3).
+ * Host half of the Group chat bundle (v0.17.5).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -18,12 +18,12 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.13.3'
+const PLUGIN_VERSION = '0.17.5'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
 /** Cordis services required before this plugin can answer requests. */
-export const inject = ['llm', 'webServer']
+export const inject = ['llm', 'webServer', 'sessions', 'agents']
 
 /** JSON API path. */
 const API_PATH = '/group-chat/api'
@@ -172,8 +172,8 @@ function showWindowsNotification(title, body, onlyWhenUnfocused = false, target 
   })
 }
 
-/** Tool loop budget per bot turn. */
-const MAX_TOOL_ROUNDS = 32
+/** Tool loop budget per bot turn (normal non-Agent bots). */
+const MAX_TOOL_ROUNDS = 100
 const MODEL_TIMEOUT_MS = 180_000
 
 /** Largest file read by the file tools, in bytes. */
@@ -432,21 +432,97 @@ function loadState() {
       return { version: 1, groups: [] }
     }
     const groups = parsed.groups.map(normalizeGroup).filter(group => group !== undefined)
-    for (const group of groups) {
-      for (const message of group.messages) {
-        if (message.agentLog === true && message.status === 'running') {
-          message.status = 'error'
-          message.stream = ''
-          message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}⚠ 执行中断（插件重载）`.slice(-12_000)
-          const member = group.members.find(candidate => candidate.id === message.memberId)
-          if (member !== undefined) member.sessionId = ''
-        }
-      }
-    }
     return { version: 1, groups }
   } catch {
     return { version: 1, groups: [] }
   }
+}
+
+/**
+ * Resume Agent logs whose DSH session is still running after a host reload,
+ * and close the ones whose session is no longer running.
+ * The member keeps its `sessionId`: the DSH session usually still exists and
+ * must be reusable after the host reloads.
+ * @param {object} state - loaded plugin state, mutated in place.
+ * @param {Map<string, object>} agentPending - live execution records, repopulated.
+ * @param {(sessionId: string) => object|undefined} agentForSession - live Agent lookup.
+ * @returns {{changed: boolean, restored: number}} repair summary.
+ */
+export function restoreInterruptedAgentLogs(state, agentPending, agentForSession) {
+  let changed = false
+  let restored = 0
+  for (const group of state.groups) {
+    for (const message of group.messages) {
+      if (message.agentLog !== true || message.status !== 'running') continue
+      const member = group.members.find(candidate => candidate.id === message.memberId)
+      const sessionId = member?.sessionId ?? ''
+      const agent = sessionId.length > 0 ? agentForSession(sessionId) : undefined
+      if (agent?.status === 'running') {
+        agentPending.set(sessionId, {
+          groupId: group.id,
+          memberId: message.memberId,
+          tools: [],
+          logId: message.id,
+          turn: undefined,
+          restored: true,
+        })
+        restored += 1
+        continue
+      }
+      message.status = 'error'
+      message.stream = ''
+      const note = '⚠ 执行中断（插件重载；原 DSH 会话仍保留）'
+      if (!message.text.includes('执行中断（插件重载')) {
+        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note}`.slice(-12_000)
+      }
+      changed = true
+    }
+  }
+  return { changed, restored }
+}
+
+/**
+ * Attach one Agent session to its room's DSH Workspace.
+ * @param {object} ctx - host context.
+ * @param {object} group - room carrying the workspace path.
+ * @param {string} sessionId - bound DSH session.
+ * @returns {Promise<{attached: boolean, workspaceId?: string}>} attach result.
+ */
+export async function attachAgentToWorkspace(ctx, group, sessionId) {
+  if (typeof group.workspace !== 'string' || group.workspace.length === 0) return { attached: false }
+  const registry = ctx.get('workspaceRegistry')
+  if (registry === undefined) throw new ApiError(503, '工作区服务暂不可用。')
+  const workspace = await registry.create(group.workspace)
+  await workspace.attachSession(sessionId)
+  return { attached: true, workspaceId: workspace.id }
+}
+
+/**
+ * Attach every already-bound Agent session to its room's Workspace on startup.
+ * This migrates sessions created before the `workspaceId` create path.
+ * @param {object} ctx - host context.
+ * @param {object} state - plugin state.
+ * @returns {Promise<number>} number of successfully attached sessions.
+ */
+export async function attachBoundAgentSessions(ctx, state) {
+  const registry = ctx.get('workspaceRegistry')
+  if (registry === undefined) return 0
+  let attached = 0
+  for (const group of state.groups) {
+    if (typeof group.workspace !== 'string' || group.workspace.length === 0) continue
+    for (const member of group.members) {
+      if (member.isAgent !== true || typeof member.sessionId !== 'string' || member.sessionId.length === 0) continue
+      const live = ctx.sessions?.get?.(member.sessionId)
+      if (live?.header?.origin === 'subagent') continue
+      try {
+        await attachAgentToWorkspace(ctx, group, member.sessionId)
+        attached += 1
+      } catch (error) {
+        ctx.logger.warn(`group-chat: could not attach Agent session ${member.sessionId}: ${String(error)}`)
+      }
+    }
+  }
+  return attached
 }
 
 /** Persist the state atomically. */
@@ -506,10 +582,13 @@ function diagnoseModelFailure(raw) {
   if (/model_not_found|no available channel|model.*not found|unknown model/.test(lower)) {
     return result('模型通道不可用', '当前 provider 没有可用通道提供这个模型；请换模型/provider，或稍后重试。')
   }
+  if (/invalid_request|req-1001|bad request|invalid request|"code":400/.test(lower)) {
+    return result('请求参数被上游拒绝', '通道可能正常，但这次请求体不被接受；常见于工具 schema、模型参数或消息格式不兼容。可先关闭工具/换模型或 provider，并把原始错误交给上游。')
+  }
   if (/upstream_error|站点出错|bad gateway|502|503|504/.test(lower)) {
     return result('上游站点错误', '上游 provider 暂时失败；重试或换 provider；持续出现请联系上游并提供请求 ID。')
   }
-  if (/invalid api key|unauthorized|authentication|401|permission denied|forbidden|403/.test(lower)) {
+  if (/invalid api key|incorrect api key|invalid_api_key|unauthorized|authentication_error|authentication failed|401/.test(lower)) {
     return result('认证失败', 'API key、账号权限或 provider 配置无效；请在 DSH 设置里重新检查凭据。')
   }
   if (/rate.?limit|too many requests|429|quota|额度|余额/.test(lower)) {
@@ -630,6 +709,7 @@ function normalizeGroup(raw) {
     toolsEnabled: raw.toolsEnabled !== false,
     allowShell: raw.allowShell === true,
     botMentions: raw.botMentions !== false,
+    autoApprove: raw.autoApprove === true,
     maxBotTurns: clamp(raw.maxBotTurns, 1, 8, DEFAULT_BOT_TURNS),
     members,
     messages: messages,
@@ -640,7 +720,7 @@ function normalizeGroup(raw) {
 }
 
 /** Normalize a room supplied by the browser before storing it. */
-function cleanGroupInput(raw, previous) {
+export function cleanGroupInput(raw, previous) {
   const name = text(raw?.name, 60)
   if (name.length === 0) throw new ApiError(400, '群聊名称不能为空。')
   if (!Array.isArray(raw?.members) || raw.members.length === 0) {
@@ -671,11 +751,16 @@ function cleanGroupInput(raw, previous) {
   if (leadIndex < 0) leadIndex = 0
   members[leadIndex].isLead = true
   const mode = raw.mode === 'all' || raw.mode === 'mention' ? raw.mode : 'lead'
-  const requestedWorkspace = text(raw?.workspace, 1000)
+  const requestedWorkspace = raw?.workspace
   let workspace = previous?.workspace ?? ''
-  if (requestedWorkspace.length > 0) {
-    if (!isAbsolute(requestedWorkspace)) throw new ApiError(400, '工作目录必须是绝对路径。')
-    workspace = resolve(requestedWorkspace)
+  if (requestedWorkspace !== undefined) {
+    const value = text(requestedWorkspace, 1000)
+    if (value.length > 0) {
+      if (!isAbsolute(value)) throw new ApiError(400, '工作目录必须是绝对路径。')
+      workspace = resolve(value)
+    } else {
+      workspace = ''
+    }
   }
   const toolsEnabled = raw?.toolsEnabled === undefined
     ? previous?.toolsEnabled ?? true
@@ -686,6 +771,9 @@ function cleanGroupInput(raw, previous) {
   const botMentions = raw?.botMentions === undefined
     ? previous?.botMentions ?? true
     : raw.botMentions === true
+  const autoApprove = raw?.autoApprove === undefined
+    ? previous?.autoApprove ?? false
+    : raw.autoApprove === true
   const maxBotTurns = clamp(raw?.maxBotTurns, 1, 8, previous?.maxBotTurns ?? DEFAULT_BOT_TURNS)
   return {
     id: previous?.id ?? randomUUID(),
@@ -695,6 +783,7 @@ function cleanGroupInput(raw, previous) {
     toolsEnabled,
     allowShell: toolsEnabled && allowShell,
     botMentions,
+    autoApprove,
     maxBotTurns,
     members,
     messages: previous?.messages ?? [],
@@ -757,6 +846,7 @@ function publicState(state) {
         toolsEnabled: group.toolsEnabled,
         allowShell: group.allowShell,
         botMentions: group.botMentions,
+        autoApprove: group.autoApprove === true,
         maxBotTurns: group.maxBotTurns,
         members: group.members,
         messages: group.messages,
@@ -1278,17 +1368,68 @@ export function apply(ctx) {
   const settings = loadSettings()
   const running = new Map()
   const agentPending = new Map()
+  const approvalPending = new Map()
   const lastSessionText = new Map()
   const questionNotified = new Set()
   const groupUnreadTimers = new Map()
   const groupUnreadNotify = new Map()
   const subscribers = new Map()
+  const restoreTimers = new Set()
   let catalogCache
   let clientReady
-  /** Persist one mutation and keep a write failure host-side. */
-  const persist = () => {
-    if (!saveState(state)) ctx.logger.error('group-chat: could not persist state')
+  let persistTimer
+  let persistDirty = false
+  /** Write the whole state now; failures stay host-side and retry on the next mutation. */
+  const writeState = () => {
+    persistDirty = false
+    if (saveState(state)) return true
+    persistDirty = true
+    ctx.logger.error('group-chat: could not persist state')
+    return false
   }
+  /** Flush a pending debounced write immediately (unload and shutdown paths). */
+  const flushPersist = () => {
+    if (persistTimer !== undefined) {
+      clearTimeout(persistTimer)
+      persistTimer = undefined
+    }
+    if (persistDirty) writeState()
+  }
+  /** Mark the state dirty and coalesce rapid Agent-log writes into one disk write. */
+  const persist = () => {
+    persistDirty = true
+    if (persistTimer !== undefined) return
+    persistTimer = setTimeout(() => {
+      persistTimer = undefined
+      if (persistDirty) writeState()
+    }, 250)
+  }
+  const restoredAgentLogs = restoreInterruptedAgentLogs(
+    state,
+    agentPending,
+    sessionId => ctx.get('agents')?.get?.(sessionId),
+  )
+  if (restoredAgentLogs.changed) {
+    if (!writeState()) ctx.logger.error('group-chat: could not persist repaired Agent logs')
+  }
+  if (restoredAgentLogs.restored > 0) {
+    ctx.logger.info(`group-chat: resumed ${restoredAgentLogs.restored} Agent log(s) after reload`)
+    const timer = setTimeout(() => {
+      restoreTimers.delete(timer)
+      for (const [sessionId, pending] of [...agentPending]) {
+        if (pending.restored !== true) continue
+        const agent = ctx.get('agents')?.get?.(sessionId)
+        if (agent?.status === 'running') continue
+        finishAgentTurn(sessionId, 'error', '插件重载后未收到 turn/end')
+      }
+    }, 5000)
+    restoreTimers.add(timer)
+  }
+  void attachBoundAgentSessions(ctx, state)
+    .then(count => {
+      if (count > 0) ctx.logger.info(`group-chat: attached ${count} existing Agent session(s) to workspaces`)
+    })
+    .catch(error => ctx.logger.warn(`group-chat: workspace migration failed: ${String(error)}`))
 
   /** Resolve the workspace most recently used by the harness. */
   function defaultRoot() {
@@ -1322,10 +1463,21 @@ export function apply(ctx) {
       try {
         if (!existsSync(activationFile)) return
         const raw = readFileSync(activationFile, 'utf8').trim()
-        if (raw.length === 0 || raw === lastRaw) return
+        if (raw.length === 0) {
+          lastRaw = ''
+          return
+        }
+        if (raw === lastRaw) return
+        let target
+        try {
+          target = JSON.parse(raw)
+        } catch {
+          // PowerShell may still be writing the file; retry on the next tick.
+          lastRaw = ''
+          return
+        }
         lastRaw = raw
         writeFileSync(activationFile, '', 'utf8')
-        const target = JSON.parse(raw)
         if (target?.kind === 'session' && typeof target.sessionId === 'string') {
           broadcast({ type: 'open-target', target })
         } else if (target?.kind === 'group' && typeof target.groupId === 'string') {
@@ -1530,6 +1682,24 @@ export function apply(ctx) {
     return undefined
   }
 
+  /** Cancel one live DSH Agent turn through the Agent service. */
+  function cancelAgentSession(sessionId) {
+    if (sessionId.length === 0) return
+    try {
+      const agent = ctx.get('agents')?.get?.(sessionId)
+      agent?.cancel?.({ kind: 'user' }, { keepInbox: true })
+    } catch {
+      // The session may already be idle or gone; cancellation is best effort.
+    }
+  }
+
+  /** Refuse structural edits while a tracked Agent turn still owns part of the room. */
+  function requireNoAgentTurn(group) {
+    for (const pending of agentPending.values()) {
+      if (pending.groupId === group.id) throw new ApiError(409, '这个群的 Agent 还在执行，请先停止。')
+    }
+  }
+
   /** Broadcast the sidebar unread marker once a room is really idle. */
   function scheduleGroupUnread(groupId, notify = true) {
     const previous = groupUnreadTimers.get(groupId)
@@ -1643,7 +1813,7 @@ export function apply(ctx) {
         persist()
         broadcast({ type: 'agent-log', groupId: owner.group.id, message })
       }
-      broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id })
+      broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id, sessionId })
       scheduleGroupUnread(owner.group.id)
       const registry = ctx.get('workspaceRegistry')
       if (typeof registry?.archiveSession === 'function') {
@@ -1717,6 +1887,8 @@ export function apply(ctx) {
         : configuredTurns
       let botTurns = 0
       let dropped = false
+      // Let the send response reach the browser before normal-bot stream events.
+      await new Promise(resolve => setImmediate(resolve))
       while (queue.length > 0) {
         if (controller.signal.aborted) break
         if (botTurns >= cap) {
@@ -1803,6 +1975,9 @@ export function apply(ctx) {
         agentPending: [...agentPending.values()]
           .filter(pending => pending.groupId === group.id)
           .map(pending => ({ memberId: pending.memberId, logId: pending.logId })),
+        approvals: [...approvalPending.values()]
+          .filter(pending => pending.groupId === group.id)
+          .map(({ finish, ...detail }) => detail),
       })),
       update: publicUpdate(),
     }
@@ -1825,6 +2000,54 @@ export function apply(ctx) {
         defaultRoot: defaultRoot(),
         clientReady,
       }
+    }
+    if (action === 'approval-decision') {
+      const id = text(payload.id, 100)
+      const outcome = payload.outcome === 'allowed-once' || payload.outcome === 'rejected' || payload.outcome === 'cancelled'
+        ? payload.outcome
+        : undefined
+      if (outcome === undefined) throw new ApiError(400, '无效的审批结果。')
+      const pending = approvalPending.get(id)
+      if (pending === undefined) throw new ApiError(404, '这个审批已经结束。')
+      pending.finish(outcome)
+      return { ok: true }
+    }
+    if (action === 'agent-session-origin') {
+      const sessionId = text(payload.sessionId, 100)
+      if (sessionId.length === 0) throw new ApiError(400, '会话 id 不能为空。')
+      const session = ctx.sessions?.get?.(sessionId)
+      let exists = session !== undefined
+      let origin = session?.header?.origin
+      if (origin === undefined) {
+        const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+        const stored = typeof persistence?.stat === 'function' ? await persistence.stat(sessionId) : undefined
+        if (stored !== undefined) exists = true
+        origin = stored?.header?.origin
+      }
+      return { ok: true, exists, subagent: origin === 'subagent' }
+    }
+    if (action === 'agent-status') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const memberId = text(payload.memberId, 80)
+      const sessionId = text(payload.sessionId, 100)
+      const pending = agentPending.get(sessionId)
+      const log = pending !== undefined
+        ? group.messages.find(message => message.id === pending.logId)
+        : [...group.messages].reverse().find(message => message.agentLog === true && message.memberId === memberId)
+      return {
+        ok: true,
+        status: log?.status ?? 'idle',
+        logId: log?.id ?? '',
+        running: log?.status === 'running',
+      }
+    }
+    if (action === 'clear-agent-logs') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const memberId = text(payload.memberId, 80)
+      group.messages = group.messages.filter(message => !(message.agentLog === true && message.error === true && message.memberId === memberId))
+      group.updatedAt = new Date().toISOString()
+      persist()
+      return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'test-route') {
       const provider = text(payload.provider, 80)
@@ -1855,6 +2078,15 @@ export function apply(ctx) {
         at: new Date().toISOString(),
         userAgent,
         version: text(payload.version, 20),
+      }
+      return { ok: true }
+    }
+    if (action === 'client-error') {
+      const line = `${new Date().toISOString()} ${text(payload.message, 2000)}\n`
+      try {
+        appendFileSync(join(resolveHome(), 'group-chat', 'client-error.log'), line, 'utf8')
+      } catch {
+        // Diagnostics are best effort.
       }
       return { ok: true }
     }
@@ -1900,6 +2132,7 @@ export function apply(ctx) {
     if (action === 'truncate') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '请先停止当前回复再编辑消息。')
+      requireNoAgentTurn(group)
       const messageId = text(payload.messageId, 100)
       const index = group.messages.findIndex(message => message.id === messageId)
       if (index < 0 || group.messages[index].role !== 'user') {
@@ -1927,6 +2160,7 @@ export function apply(ctx) {
     if (action === 'update') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能修改。')
+      requireNoAgentTurn(group)
       const input = payload.group ?? {}
       const updated = cleanGroupInput({ ...group, ...input }, group)
       const index = state.groups.findIndex(candidate => candidate.id === group.id)
@@ -1980,6 +2214,7 @@ export function apply(ctx) {
     if (action === 'delete') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能删除。')
+      requireNoAgentTurn(group)
       state.groups = state.groups.filter(candidate => candidate.id !== group.id)
       persist()
       return { ok: true, state: snapshotState(), models: knownCatalog() }
@@ -1987,6 +2222,7 @@ export function apply(ctx) {
     if (action === 'clear') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能清空。')
+      requireNoAgentTurn(group)
       group.messages = []
       group.updatedAt = new Date().toISOString()
       persist()
@@ -1996,7 +2232,12 @@ export function apply(ctx) {
       const group = requireGroup(text(payload.groupId, 80))
       running.get(group.id)?.abort()
       for (const [sessionId, pending] of [...agentPending]) {
-        if (pending.groupId === group.id) finishAgentTurn(sessionId, 'error', '已停止')
+        if (pending.groupId !== group.id) continue
+        cancelAgentSession(sessionId)
+        finishAgentTurn(sessionId, 'error', '已停止')
+      }
+      for (const pending of [...approvalPending.values()]) {
+        if (pending.groupId === group.id) pending.finish('cancelled')
       }
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
@@ -2006,10 +2247,43 @@ export function apply(ctx) {
       if (member === undefined) throw new ApiError(404, '成员不存在。')
       const sessionId = text(payload.sessionId, 100)
       if (sessionId.length === 0) throw new ApiError(400, '会话 id 不能为空。')
+      const live = ctx.sessions?.get?.(sessionId)
+      let exists = live !== undefined
+      let origin = live?.header?.origin
+      if (!exists) {
+        const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+        const stored = typeof persistence?.stat === 'function' ? await persistence.stat(sessionId) : undefined
+        exists = stored !== undefined
+        origin = stored?.header?.origin
+      }
+      if (!exists) throw new ApiError(400, '找不到这个 DSH 会话，可能已被删除。')
+      if (origin === 'subagent') throw new ApiError(400, '子代理会话不能绑定为群成员。')
+      for (const candidate of state.groups) {
+        for (const other of candidate.members) {
+          if (other.isAgent !== true || other.sessionId !== sessionId) continue
+          if (candidate.id === group.id && other.id === member.id) continue
+          throw new ApiError(409, '这个会话已经绑定到其他成员。')
+        }
+      }
       member.isAgent = true
       member.sessionId = sessionId
       persist()
       return { ok: true, state: snapshotState(), models: knownCatalog() }
+    }
+    if (action === 'attach-agent-session') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
+      const sessionId = text(payload.sessionId, 100)
+      if (member === undefined || member.isAgent !== true || member.sessionId !== sessionId) {
+        throw new ApiError(400, 'Agent 成员没有绑定到该会话。')
+      }
+      try {
+        return { ok: true, ...(await attachAgentToWorkspace(ctx, group, sessionId)) }
+      } catch (error) {
+        if (error instanceof ApiError) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        throw new ApiError(409, `Agent 会话未能挂入群工作区：${message}`)
+      }
     }
     if (action === 'agent-start') {
       const group = requireGroup(text(payload.groupId, 80))
@@ -2038,7 +2312,7 @@ export function apply(ctx) {
       group.updatedAt = new Date().toISOString()
       persist()
       broadcast({ type: 'agent-log', groupId: group.id, message: log })
-      agentPending.set(sessionId, { groupId: group.id, memberId: member.id, tools: [], logId })
+      agentPending.set(sessionId, { groupId: group.id, memberId: member.id, tools: [], logId, turn: undefined })
       return { ok: true, logId }
     }
     if (action === 'agent-end') {
@@ -2051,13 +2325,37 @@ export function apply(ctx) {
       const group = requireGroup(text(payload.groupId, 80))
       const messageText = text(payload.text, MAX_USER_MESSAGE)
       if (messageText.length === 0) throw new ApiError(400, '消息不能为空。')
+      if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，请稍候。')
       const mentionIds = Array.isArray(payload.mentions)
         ? payload.mentions.map(value => text(value, 80)).filter(Boolean)
         : []
       const attachments = Array.isArray(payload.attachments)
         ? payload.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10)
         : []
-      await answer(group, messageText, mentionIds, attachments, signal)
+      // Normal bots keep running after this response; otherwise one slow model
+      // or tool loop turned the HTTP request into a multi-minute fetch that a
+      // page reload could abort before the client ever started Agent turns.
+      const controller = new AbortController()
+      void answer(group, messageText, mentionIds, attachments, controller.signal).catch(error => {
+        ctx.logger.error('group-chat: background answer failed')
+        ctx.logger.error(error)
+        const current = state.groups.find(candidate => candidate.id === group.id)
+        if (current !== undefined) {
+          const message = error instanceof Error ? error.message : String(error)
+          const notice = {
+            id: randomUUID(),
+            role: 'system',
+            name: '系统',
+            emoji: '⚠️',
+            text: `本轮回复失败：${message}`.slice(0, 2000),
+            at: new Date().toISOString(),
+          }
+          current.messages.push(notice)
+          current.updatedAt = new Date().toISOString()
+          persist()
+          broadcast({ type: 'notice', groupId: current.id, text: notice.text })
+        }
+      })
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     throw new ApiError(400, `未知操作：${action || '(空)'}`)
@@ -2274,7 +2572,15 @@ export function apply(ctx) {
   ctx.effect(() => removeEvents, 'group-chat: SSE route')
   ctx.effect(() => () => {
     for (const controller of running.values()) controller.abort()
-    agentPending.clear()
+    // Live DSH Agent turns are intentionally left running: the next apply
+    // resumes their room log through `restoreInterruptedAgentLogs`.
+    for (const pending of [...approvalPending.values()]) pending.finish('cancelled')
+    for (const timer of groupUnreadTimers.values()) clearTimeout(timer)
+    groupUnreadTimers.clear()
+    groupUnreadNotify.clear()
+    for (const timer of restoreTimers) clearTimeout(timer)
+    restoreTimers.clear()
+    flushPersist()
     for (const [response, ping] of subscribers) {
       clearInterval(ping)
       try {
@@ -2329,7 +2635,7 @@ export function apply(ctx) {
       lastSessionText.delete(sessionId)
     }
     if (event.type === 'tool/call' && event.data?.name === 'ask_user_question') {
-      const callId = String(event.data.id ?? '')
+      const callId = String(event.data.callId ?? '')
       if (callId.length === 0 || !questionNotified.has(callId)) {
         if (callId.length > 0) {
           questionNotified.add(callId)
@@ -2348,6 +2654,10 @@ export function apply(ctx) {
       }
     }
     if (!agentPending.has(sessionId)) return
+    if (event.type === 'turn/start') {
+      const pending = agentPending.get(sessionId)
+      if (pending !== undefined) pending.turn = event.data?.turn
+    }
     if (event.type === 'assistant/message') appendAgentMessage(sessionId, event)
     else if (event.type === 'tool/call') {
       const pending = agentPending.get(sessionId)
@@ -2365,12 +2675,51 @@ export function apply(ctx) {
         : ''
       appendAgentLog(sessionId, `↳ ${result.slice(0, 500)}${event.data?.message?.isError === true ? ' [error]' : ''}`)
     } else if (event.type === 'turn/end') {
+      const pending = agentPending.get(sessionId)
+      if (pending?.turn !== undefined && event.data?.turn !== undefined && pending.turn !== event.data.turn) return
       finishAgentTurn(sessionId, event.data?.reason?.kind === 'error'
         || event.data?.reason?.kind === 'aborted'
         || event.data?.reason?.kind === 'blocked' ? 'error' : 'done',
       String(event.data?.reason?.error?.message ?? event.data?.reason?.error ?? ''))
     }
   }), 'group-chat: agent session events')
+  ctx.effect(() => ctx.on('approval/request', (request, next) => {
+    const sessionId = String(request?.agent?.session?.id ?? '')
+    const owner = agentOwner(sessionId)
+    if (owner === undefined) return next()
+    if (owner.group.autoApprove === true) return 'allowed-once'
+    const id = randomUUID()
+    const detail = {
+      id,
+      groupId: owner.group.id,
+      memberId: owner.member.id,
+      memberName: owner.member.name,
+      toolName: String(request.toolName ?? ''),
+      reason: String(request.reason ?? ''),
+      callId: request.callId === undefined ? undefined : String(request.callId),
+    }
+    broadcast({ type: 'approval-request', approval: detail })
+    return new Promise(resolve => {
+      let settled = false
+      const finish = outcome => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        request.signal?.removeEventListener('abort', onAbort)
+        approvalPending.delete(id)
+        broadcast({ type: 'approval-resolved', id, groupId: owner.group.id, outcome })
+        resolve(outcome)
+      }
+      const onAbort = () => finish('cancelled')
+      const timer = setTimeout(() => finish('unavailable'), 10 * 60 * 1000)
+      if (request.signal?.aborted) {
+        finish('cancelled')
+        return
+      }
+      request.signal?.addEventListener('abort', onAbort, { once: true })
+      approvalPending.set(id, { ...detail, finish })
+    })
+  }, { global: true, prepend: true }), 'group-chat: group agent approvals')
   ctx.effect(() => ctx.on('user-questions/request', (request, next) => {
     const question = request?.questions?.[0]
     const key = String(request?.wait?.callId ?? '')
@@ -2379,7 +2728,7 @@ export function apply(ctx) {
         questionNotified.add(key)
         if (questionNotified.size > 200) questionNotified.clear()
       }
-      const questionSessionId = String(request?.sessionId ?? request?.session?.id ?? '')
+      const questionSessionId = String(request?.agent?.session?.id ?? request?.sessionId ?? request?.session?.id ?? '')
       showWindowsNotification(
         'DSH · 需要你的选择',
         String(question.header ?? question.question ?? 'Agent 正在等待你的回答').slice(0, 200),
