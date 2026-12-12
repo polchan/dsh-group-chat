@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english) · [GitHub](https://github.com/polchan/dsh-group-chat) · [Releases](https://github.com/polchan/dsh-group-chat/releases) · [MIT](LICENSE)
 
-> **v0.17.5** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
+> **v0.18.1** · DeepSeek Harness `0.2.2-rc.5` · Web GUI · Windows tested
 >
 > 多位不同模型的机器人共享一个群聊房间：流式回复、工作区文件工具、`@` 点名、机器人互相 `@` 讨论；还可以把成员标记为 **Agent**，让它在真实 DSH 会话里使用完整工具、MCP、子代理和命令。Agent 的执行过程会作为日志卡片出现在群聊里，普通 Bot 也能看到并检查。
 >
@@ -17,10 +17,14 @@
 - **成员即模型**：1–6 位机器人，各有名字、emoji 头像、人设和 provider/model，可以混用不同厂商的模型。
 - **发送队列**：Agent 或普通 Bot 还在生成时，可以继续输入并发送；消息会在当前执行结束后按顺序自动发出。
 - **复制 / 分叉**：每条消息下方都有「复制」和「分叉」。分叉会以该消息为终点复制群历史，创建一个成员配置相同的新群，后续消息清空，Agent 会话重新开始。
+- **后台调度**：Host 持久化当前消息的 Agent 轮次，关闭面板或刷新不影响后续成员。准备或执行失败后继续下一位；本轮结束后可单独重试失败或停止的轮次。已提交但结果不明的任务不自动重放。普通 Bot 的 @ 仅能追加普通 Bot。
+- **原任务重试**：失败、停止或达到输出上限时，保留首次提交的群聊输入。单独重试不回滚 DSH 会话历史、文件或已产生的操作，请先核对结果。
+- **独立发件箱**：按群保存草稿、附件引用与待发送记录，在当前网页来源的本地存储中保留至确认。网络错误后可用原请求编号重试；若界面关闭，尚未提交的发件箱记录等待再次打开。不同端口或浏览器不共享本地存储。
+- **历史和备份**：默认每群加载最近 100 条，可向前加载。自动备份保留最近 5 份有效历史版本；手动备份单独保存。主存档异常时尝试恢复，不能安全恢复则只读。导入 JSON（≤32 MiB）只创建副本，解除会话绑定并关闭自动批准与 Shell；导出含历史和附件路径，不含附件文件本身。
 - **Agent 顺序与普通 Bot 并行**：全员模式下 Agent 成员仍逐个执行，后一个会等前一个 `turn/end` 后才启动；普通 Bot 由 Host 在后台执行，不再用长 HTTP 请求阻塞 Agent 启动。每个 Agent 的执行记录显示在对应最终消息的卡片下方。
 - **执行状态按 turn 对齐**：Agent 日志记录 `turn/start` 的 turn 号，只有同一 turn 的 `turn/end` 才能结束记录；避免排队 turn/旧 turn 提前把状态改错。
 - **工具轮数上限**：普通 Bot 每回合最多 100 轮工具调用（原 32）；Agent 使用 DSH Agent 循环。
-- **群聊 Agent 工作区归属**：注册群工作目录为 DSH Workspace，并用 `sessions.create({ workspaceId })` 在创建时直接挂入；Host 启动时也会把已绑定的旧会话通过 `attachSession` 自动迁移；回合结束后归档，不再落入「未分组」。
+- **群聊 Agent 工作区归属**：注册群工作目录为 DSH Workspace，并用 `sessionController.create({ workspaceId })` 在创建时直接挂入；Host 启动时也会把已绑定的旧会话通过 `attachSession` 自动迁移；回合结束后归档，不再落入「未分组」。
 - **自动审批开关**：群设置可开启「自动审批」；群内 Agent 的审批请求自动允许一次，不再弹窗。
 - **群聊审批优先**：关闭自动审批时，审批拦截优先于原生 UI，只在群聊里弹。
 - **群聊审批弹窗**：Agent 在群里请求审批时，群聊面板弹出「允许一次 / 拒绝 / 取消」，审批结果回传 DSH 会话。
@@ -30,17 +34,17 @@
 - **错误解释**：模型/Agent 失败会分类为模型通道不可用、上游站点错误、认证、限流、上下文超限、超时、网络等，并显示处理建议和原始错误。
 - **远程命令提示**：复杂 ssh 命令先写脚本再 scp，引号/EOF 错误不要原样重试。
 - **刷新后运行状态**：Host 返回 `running` / `agentPending`；刷新后仍显示 Agent 执行提示、实时日志和停止按钮。
-- **Agent 会话自愈**：Host 重载时保留 `sessionId`；如果 DSH 会话仍在运行，会把执行记录重新接上并继续接收 `turn/end`；只有会话确实已结束时才把日志标为中断。成员编辑可手动重置会话；停止会真正取消 DSH 回合。
+- **会话恢复**：重载只接管 RPC、会话和 DSH 回合匹配的任务。更改群工作目录时保留原会话和群聊记录，下次执行时在新目录重新绑定。
 - **执行记录收纳**：每条 Bot 消息下方对应一条「⚙ Agent 执行记录 · N」，点击弹窗查看；不再把所有记录合并到底部，运行中的记录保持展开。
 - **插件更新**：标题栏版本按钮可设置「仅通知 / 自动更新 / 关闭」；自动更新会下载 GitHub Release、校验 SHA256、安装并提示重启。
-- **停止后编辑消息**：空闲时点用户消息上的 ✎，会删除该消息及其后的回复，并把文本放回输入框。
+- **编辑历史消息**：✎ 恢复文本和附件，不立即删除历史。确认发送后，先备份再一次性替换该消息及其后续记录；请求失败可在发件箱重试。
 - **运行中的消息队列**：运行期间发送的消息进入队列，可编辑、立即执行或删除；停止不会清空队列。
 - **文件/图片链接**：Bot 回复里的 Markdown 链接、`![图片](路径)` 和相对路径可点击；图片在消息内预览，文件用系统默认程序打开。
 - **点击通知跳转**：点击「DSH · 会话完成」Toast 会打开对应会话；点击「群聊」Toast 会打开对应群聊房间。
 - **全局完成/提问通知**：DSH 任意根会话回合结束时，如果 DSH 不在前台，就弹 DSH 原生通知并亮任务栏绿点；Agent 通过 `ask_user_question` 等待选择时也会提示。
 - **失败执行收纳**：只保留最近一轮回复中失败的 Agent 记录；聊天区不显示失败卡片，标题栏右侧「⚠ 执行失败 · N」按钮打开详情。
 - **群聊列表未读点**：未读房间名称后面显示绿色小圆点；打开该房间后清除。
-- **停止与超时**：停止会清空本地发送队列和 Agent 状态，并真正取消 DSH Agent 回合；普通 Bot 单次模型请求超过 180 秒会超时；Agent 等待上限为 60 分钟，超时只停止等待，不会自动取消任务。
+- **停止与超时**：停止当前轮次及剩余成员，不清空后续排队消息。等待 DSH 确认，15 秒仍未确认会提示再次停止。普通 Bot 单次请求超时 180 秒；Agent 准备上限 90 秒，运行时不按时长截断。
 - **错误详情弹窗**：点击红色工具/模型错误标签，可查看失败命令、退出码和 stderr 输出。
 - **流式回复**：模型 token 通过 SSE 实时推到气泡里，不用等整段生成完。
 - **工作区文件工具**：Bot 可以列目录、读文件、写文件、按文本搜索；全部限制在群聊设置的「工作目录」内。
@@ -107,7 +111,7 @@
 普通成员走插件内的轻量模型；勾选「作为 Agent 运行」的成员走真实 DSH 会话。
 
 1. 在成员编辑里勾选 Agent 并保存（只记录标记，不立即建会话）。
-2. 该成员第一次发言时，插件按成员模型创建真实 DSH 会话，并把它绑定到成员；有群工作目录时会先注册 Workspace，再用 `sessions.create({ workspaceId })` 直接挂入，创建后立即归档。
+2. 该成员第一次发言时，插件按成员模型创建真实 DSH 会话，并把它绑定到成员；有群工作目录时会先注册 Workspace，再用 `sessionController.create({ workspaceId })` 直接挂入，回合结束后尝试归档。
 3. 群聊把当前上下文和任务作为 prompt 送进会话；回合开始前自动取消归档，结束后再归档，因此不会长期占用工作区侧边栏。
 4. Agent 使用真实工具、MCP、子代理和命令执行任务；输出在群聊执行记录卡片里逐字流式显示。
 5. 最终的完整回复、工具步骤和结果回传到群聊；同一个会话持续复用，后续消息继续进入这个会话。
@@ -194,7 +198,7 @@ node --check client.js
 - **Global completion/question notifications**: when any root DSH session finishes while DSH is unfocused, show a DSH-native toast and taskbar badge; notify when an Agent waits for `ask_user_question` input.
 - **Compressed failed runs**: only failed Agent executions from the latest reply round are kept, collapsed into one expandable `⚠ Failed runs · N` row.
 - **Room unread dot**: an unread room shows a green dot after its name in the room list; opening the room clears it.
-- **Stop and timeout**: Stop clears the local send queue and Agent pending state. Each normal-bot model round times out after 180 seconds so one stuck provider cannot block the room.
+- **Stop and timeout**: Stop keeps later messages in the outbox and waits for DSH cancellation confirmation. A normal bot request times out after 180 seconds.
 - **Error details**: click a red tool/model error tag to inspect the failed command, exit code, and stderr output.
 - **Streaming replies**: tokens arrive over SSE and render into the bubble while the model is still generating.
 - **Workspace file tools**: list, read, write, and search files, all scoped to the group's workspace root.
@@ -261,7 +265,7 @@ A mentioned member always takes the message regardless of mode. A bot that @ment
 Normal members use the plugin's lightweight model calls; a member marked **Run as Agent** uses a real DSH session.
 
 1. Toggle **Run as Agent** in the member editor and save (the flag alone creates no session yet).
-2. On that member's first turn, the plugin creates a real DSH session with the member's model and binds it; the session is not attached to the workspace and is archived immediately.
+2. On that member's first turn, the plugin creates a real DSH session with the member's model and binds it; the session uses the configured workspace and is archived after the turn when idle.
 3. The room sends the current context and task as its prompt. The session is unarchived before the turn and archived after it, so it does not stay in the workspace sidebar.
 4. The Agent uses the real tools, MCP servers, subagents, and commands; its output streams token by token into the room's execution-log card.
 5. The final reply, tool steps, and results flow back into the room. The same session is reused for later messages.

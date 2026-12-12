@@ -1,10 +1,10 @@
 {
   "name": "@local/dsh-group-chat",
-  "version": "0.17.5",
+  "version": "0.18.1",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test/host.test.js"
+    "test": "node --test test/*.test.js"
   },
   "description": "Multi-model bot group chats for DeepSeek Harness, with streaming, file tools, bot discussions, real DSH Agent members, and in-room execution logs",
   "author": "polchan",
@@ -33,10 +33,12 @@
   },
   "files": [
     "index.js",
+    "archive.js",
+    "delivery.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
     "icon.svg",
     "README.md",
     "CHANGELOG.md",

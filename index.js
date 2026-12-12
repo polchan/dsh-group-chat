@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.17.5).
+ * Host half of the Group chat bundle (v0.18.1).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -8,6 +8,8 @@
  * and @-driven follow-up turns between bots.
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { openArchive, decodeArchive } from './archive.js'
+import { commitMessage, deliveryKey, receiptFor, revisionClock, pageOf } from './delivery.js'
 import { execFile } from 'node:child_process'
 import {
   appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
@@ -18,12 +20,12 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.17.5'
+const PLUGIN_VERSION = '0.18.1'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
 /** Cordis services required before this plugin can answer requests. */
-export const inject = ['llm', 'webServer', 'sessions', 'agents']
+export const inject = ['llm', 'webServer', 'sessions', 'agents', 'sessionController', 'workspaceRegistry']
 
 /** JSON API path. */
 const API_PATH = '/group-chat/api'
@@ -420,25 +422,6 @@ function isNewerVersion(candidate, current) {
 }
 
 /**
- * Load persisted plugin settings.
- * @returns {{version: 1, groups: Array<object>}}
- */
-function loadState() {
-  const file = stateFile()
-  if (!existsSync(file)) return { version: 1, groups: [] }
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.groups)) {
-      return { version: 1, groups: [] }
-    }
-    const groups = parsed.groups.map(normalizeGroup).filter(group => group !== undefined)
-    return { version: 1, groups }
-  } catch {
-    return { version: 1, groups: [] }
-  }
-}
-
-/**
  * Resume Agent logs whose DSH session is still running after a host reload,
  * and close the ones whose session is no longer running.
  * The member keeps its `sessionId`: the DSH session usually still exists and
@@ -446,9 +429,10 @@ function loadState() {
  * @param {object} state - loaded plugin state, mutated in place.
  * @param {Map<string, object>} agentPending - live execution records, repopulated.
  * @param {(sessionId: string) => object|undefined} agentForSession - live Agent lookup.
+ * @param {(session: object) => object} [boundaryOf] - current DSH turn projection.
  * @returns {{changed: boolean, restored: number}} repair summary.
  */
-export function restoreInterruptedAgentLogs(state, agentPending, agentForSession) {
+export function restoreInterruptedAgentLogs(state, agentPending, agentForSession, boundaryOf) {
   let changed = false
   let restored = 0
   for (const group of state.groups) {
@@ -457,14 +441,19 @@ export function restoreInterruptedAgentLogs(state, agentPending, agentForSession
       const member = group.members.find(candidate => candidate.id === message.memberId)
       const sessionId = member?.sessionId ?? ''
       const agent = sessionId.length > 0 ? agentForSession(sessionId) : undefined
-      if (agent?.status === 'running') {
+      const turn = group.agentTurns?.find(item => item.id === message.id && item.memberId === member?.id)
+      const boundary = agent && boundaryOf?.(agent.session)
+      const identity = turn && activeTurn(turn) && turn.sessionId === sessionId && agent?.id === sessionId
+      const queued = identity && queuedInput(agent, turn.id)
+      const owned = identity && turn.rpcConfirmed === true && agent.status === 'running'
+        && Number.isInteger(turn.dshTurn) && boundary?.lastTurn === turn.dshTurn && boundary.openTurnStartSeq != null
+      // Legacy callers without a schedule may display a transient log, never grant ownership.
+      // Disk groups always have an agentTurns array, including migrated pre-scheduler rooms.
+      const legacy = group.agentTurns === undefined && agent?.status === 'running'
+      if ((owned || queued || legacy) && !agentPending.has(sessionId)) {
         agentPending.set(sessionId, {
-          groupId: group.id,
-          memberId: message.memberId,
-          tools: [],
-          logId: message.id,
-          turn: undefined,
-          restored: true,
+          groupId: group.id, memberId: message.memberId, tools: [], logId: message.id,
+          turn: owned ? turn.dshTurn : undefined, confirmed: Boolean(owned), agent, restored: true,
         })
         restored += 1
         continue
@@ -523,20 +512,6 @@ export async function attachBoundAgentSessions(ctx, state) {
     }
   }
   return attached
-}
-
-/** Persist the state atomically. */
-function saveState(state) {
-  try {
-    const file = stateFile()
-    mkdirSync(join(resolveHome(), 'group-chat'), { recursive: true })
-    const temporary = `${file}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(state, undefined, 2), 'utf8')
-    renameSync(temporary, file)
-    return true
-  } catch {
-    return false
-  }
 }
 
 /** Coerce one value to a trimmed string with a maximum length. */
@@ -651,10 +626,11 @@ function normalizeMessage(raw, memberById) {
   const tools = Array.isArray(raw.tools)
     ? raw.tools.map(normalizeTool).filter(tool => tool !== undefined).slice(0, 20)
     : []
-  const body = text(raw.text, MAX_USER_MESSAGE)
+  const body = typeof raw.text === 'string' ? raw.text : ''
   return {
     id: text(raw.id, 80) || randomUUID(),
     role,
+    ...(role === 'user' && raw.requestId ? { requestId: text(raw.requestId, 128), digest: text(raw.digest, 64) } : {}),
     memberId: member?.id,
     name: text(raw.name, 40) || (role === 'user' ? '我' : member?.name ?? '系统'),
     emoji: text(raw.emoji, 8) || (role === 'user' ? '🙂' : member?.emoji ?? '🤖'),
@@ -663,7 +639,7 @@ function normalizeMessage(raw, memberById) {
       model: member.model,
       color: member.color,
     },
-    text: agentLog && !body.startsWith('⚙️ Agent') ? `⚙️ Agent 执行过程\n${body}` : body,
+    text: body,
     ...agentLog ? { stream: text(raw.stream, 4000) } : {},
     at: text(raw.at, 40) || new Date().toISOString(),
     ...tools.length === 0 ? {} : { tools },
@@ -671,7 +647,7 @@ function normalizeMessage(raw, memberById) {
       ? { attachments: raw.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10) }
       : {},
     ...agentLog ? { agentLog: true } : {},
-    ...raw.status === 'running' || raw.status === 'done' || raw.status === 'error' ? { status: raw.status } : {},
+    ...['running', 'done', 'error', 'limited', 'stopped'].includes(raw.status) ? { status: raw.status } : {},
     ...raw.error === true ? { error: true } : {},
     ...typeof raw.errorDetail === 'string' && raw.errorDetail.length > 0 ? { errorDetail: text(raw.errorDetail, 1000) } : {},
   }
@@ -703,6 +679,9 @@ function normalizeGroup(raw) {
   const now = new Date().toISOString()
   return {
     id: text(raw.id, 80) || randomUUID(),
+    receipts: Array.isArray(raw.receipts) ? raw.receipts.filter(r => r && typeof r.requestId === 'string' && typeof r.digest === 'string').slice(-2048) : [],
+    agentTurns: Array.isArray(raw.agentTurns) ? raw.agentTurns.filter(turn => turn && typeof turn.id === 'string'
+      && memberById.get(turn.memberId)?.isAgent && (unfinished(turn) || ['done', 'error', 'stopped', 'limited'].includes(turn.status))) : [],
     name,
     mode,
     workspace: text(raw.workspace, 1000),
@@ -739,7 +718,10 @@ export function cleanGroupInput(raw, previous) {
     const id = seenIds.has(member.id) ? randomUUID() : member.id
     seenIds.add(id)
     const isAgent = member.isAgent === true
-    return { ...member, id, isLead: false, isAgent, sessionId: isAgent ? member.sessionId : '' }
+    const previousId = previous?.members.find(item => item.id === id && item.isAgent)?.sessionId
+    // Binding is owned by the Host. Editing a room may reset, but not import, a session.
+    const sessionId = isAgent && previousId && entry.sessionId !== '' ? previousId : ''
+    return { ...member, id, isLead: false, isAgent, sessionId }
   })
   const requestedLead = text(raw.leadId, 80)
   let leadIndex = raw.members.findIndex(entry => entry?.isLead === true)
@@ -762,6 +744,10 @@ export function cleanGroupInput(raw, previous) {
       workspace = ''
     }
   }
+  // A DSH Session header has an immutable cwd. Leave the old session intact, but
+  // never attach or replay a task from another project after a directory switch.
+  const switched = previous !== undefined && workspace !== previous.workspace
+  if (switched) for (const member of members) member.sessionId = ''
   const toolsEnabled = raw?.toolsEnabled === undefined
     ? previous?.toolsEnabled ?? true
     : raw.toolsEnabled === true
@@ -787,6 +773,8 @@ export function cleanGroupInput(raw, previous) {
     maxBotTurns,
     members,
     messages: previous?.messages ?? [],
+    receipts: previous?.receipts ?? [],
+    agentTurns: switched ? [] : (previous?.agentTurns ?? []).filter(turn => members.some(member => member.isAgent && member.id === turn.memberId)),
     unread: previous?.unread === true,
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -819,21 +807,28 @@ function respond(res, status, payload) {
 
 /** Read one JSON request body. */
 async function readJson(req) {
-  let body = ''
+  const chunks = []
+  let length = 0
   for await (const chunk of req) {
-    body += chunk
-    if (body.length > MAX_BODY) throw new ApiError(413, '请求体过大。')
+    const bytes = Buffer.from(chunk)
+    chunks.push(bytes)
+    length += bytes.length
+    if (length > 40 * 1024 * 1024) throw new ApiError(413, '请求体过大。')
   }
-  if (body.length === 0) return {}
+  if (length === 0) return {}
+  const body = Buffer.concat(chunks).toString('utf8')
   try {
-    return JSON.parse(body)
-  } catch {
+    const result = JSON.parse(body)
+    if (result?.action !== 'import' && body.length > MAX_BODY) throw new ApiError(413, '请求体过大。')
+    return result
+  } catch (error) {
+    if (error instanceof ApiError) throw error
     throw new ApiError(400, '请求体不是合法 JSON。')
   }
 }
 
 /** Build the stable client-facing state. */
-function publicState(state) {
+function publicState(state, limits) {
   return {
     version: 1,
     groups: [...state.groups]
@@ -849,7 +844,8 @@ function publicState(state) {
         autoApprove: group.autoApprove === true,
         maxBotTurns: group.maxBotTurns,
         members: group.members,
-        messages: group.messages,
+        ...pageOf(group, limits),
+        agentTurns: (group.agentTurns ?? []).map(({ prompt, ...turn }) => turn),
         unread: group.unread === true,
         createdAt: group.createdAt,
         updatedAt: group.updatedAt,
@@ -1359,12 +1355,203 @@ function appendReply(group, bot, result, messageId) {
   return message
 }
 
+function buildAgentPrompt(group, member) {
+  const task = [...group.messages].reverse().find(item => item.role === 'user')
+  const transcript = (group.messages ?? [])
+    .filter(message => message !== task && (message.role === 'user' || (message.role === 'bot' && !message.agentLog)))
+    .slice(-40)
+    .map(message => {
+      const attachmentText = Array.isArray(message.attachments) && message.attachments.length > 0
+        ? `\n[附件：${message.attachments.map(item => `${item.name} → ${item.path}`).join('；')}]`
+        : ''
+      return `${message.name}：${String(message.text ?? '').slice(0, 200_000)}${attachmentText}`
+    })
+    .join('\n')
+    .slice(-Math.max(1, 400_000 - (task?.text?.length ?? 0)))
+  return [
+    `你是群聊「${group.name}」的 Agent 成员「${member.name}」。`,
+    member.persona.length > 0 ? `你的人设：${member.persona}` : '',
+    '你运行在真实 DSH Agent 会话里，拥有当前 profile 启用的完整工具、MCP、子代理和命令能力。',
+    '请以群成员身份回复，并实际使用工具完成任务；不要只给建议。需要的信息先自己查，做完再汇报。',
+    '通过 ssh 执行远程命令时避免多层引号嵌套：复杂命令先写成本地 .sh，再用 scp 传到远端执行；带括号、$、反引号或引号的远程命令尤其容易解析失败。',
+    '如果一条命令因引号/EOF 报错，不要原样重试；改成脚本文件或更简单的单层引号命令。',
+    '只输出要发到群里的话，不要写名字前缀，不要解释你是 AI；需要时简短说明你做了什么。',
+    '',
+    '群聊记录：',
+    transcript,
+    `本轮用户任务（请直接回应此任务）：${task?.text ?? ''}`,
+    ...(task?.attachments ?? []).map(item => `附件：${item.name} → ${item.path}`),
+  ].filter(line => line.length > 0).join('\n')
+}
+
+
+/** Only the Host owns the schedule. Each entry gets one immutable identity, even for repeated members. */
+export function planAgentTurns(responders) {
+  const members = responders.filter(member => member.isAgent === true)
+  const turns = []
+  for (let round = 1; round <= 5; round++) {
+    for (const member of members) {
+      if ((member.replyRounds ?? 1) >= round) turns.push({ id: randomUUID(), memberId: member.id, round, status: 'waiting' })
+    }
+  }
+  return turns
+}
+
+const queuedInput = (agent, id) => agent?.inbox?.nextTurn?.find(item => item.source?.rpcId === id)
+const activeTurn = turn => ['running', 'stopping', 'stop-failed'].includes(turn.status)
+const unfinished = turn => turn.status === 'waiting' || turn.status === 'preparing' || activeTurn(turn)
+const scheduled = group => group.agentTurns?.some(unfinished) === true
+
+/** Never replay a submitted prompt just because its acknowledgement was lost. */
+export function restoreSchedule(group, pending) {
+  for (const turn of group.agentTurns ?? []) {
+    if (turn.status === 'preparing') turn.status = 'waiting'
+    if (!activeTurn(turn)) continue
+    const member = group.members.find(m => m.id === turn.memberId)
+    const live = pending.get(member?.sessionId)
+    if (live?.logId === turn.id) continue
+    const log = group.messages.find(m => m.id === turn.id && m.agentLog)
+    turn.status = ['done', 'limited', 'stopped'].includes(log?.status) ? log.status : 'error'
+    if (turn.status === 'error') turn.detail = log?.errorDetail || '重载时无法确认执行结果，请核对后手动重试。'
+  }
+}
+
+/** Resolve through DSH's Session controller so the configured preset and workspace are mounted. */
+export async function prepareAgent(ctx, group, member, current, save) {
+  const service = ctx.get('sessionController')
+  const registry = ctx.get('workspaceRegistry')
+  if (!service) throw new Error('DSH 会话控制器未就绪。')
+  const route = { provider: member.provider, model: member.model }
+  if (!route.provider || !route.model) throw new Error('请先配置 Agent 的模型。')
+  await ctx.llm.resolveCallConfig(route)
+  if (!current()) return
+  let result = member.sessionId ? await service.resolveAgent(member.sessionId) : undefined
+  if (!current()) return
+  if (result?.error && result.error.code !== 'session/not-found') throw result.error
+  if (!result?.agent) {
+    const workspace = group.workspace ? await registry.create(group.workspace) : undefined
+    if (!current()) return
+    const created = await service.create(workspace ? { workspaceId: workspace.id } : {})
+    if (!current()) {
+      // The call crossed stop, timeout or disposal. Never overwrite a newer binding.
+      // Use the already-captured registry, not a service lookup on a disposed context.
+      try {
+        await registry.archiveSession(created.sessionId)
+      } catch (error) {
+        console.warn(`群聊迟到会话归档失败，原会话已保留：${created.sessionId} ${String(error)}`)
+      }
+      return
+    }
+    member.sessionId = created.sessionId
+    save()
+    result = await service.resolveAgent(member.sessionId)
+    if (result.error) throw result.error
+  } else if (group.workspace) {
+    await attachAgentToWorkspace(ctx, group, member.sessionId)
+  }
+  if (!current()) return
+  const agent = result.agent
+  if (agent.id !== member.sessionId || agent.session.header.origin === 'subagent') throw new Error('Agent 会话身份不匹配。')
+  if (registry?.archivedSessionIds?.includes(agent.id)) await registry.unarchiveSession(agent.id)
+  if (!current()) return
+  if (agent.status === 'running' || agent.inbox?.nextTurn?.length) throw new Error('该会话正在执行其他任务，未重复投递。')
+  // Select only on this Agent, never change the global default route.
+  agent.model.select(route)
+  const actual = agent.model.current()
+  if (actual?.model !== route.model || actual?.provider !== route.provider) throw new Error('Agent 模型选择未生效。')
+  return agent
+}
+
+/** One synchronous claim per room, followed by cancellable asynchronous preparation. */
+export function createScheduler({ ctx, pending, save, changed, finish }) {
+  let disposed = false
+  const timers = new Map()
+  function clear(turn) {
+    clearTimeout(timers.get(turn))
+    timers.delete(turn)
+  }
+  function advance(group) {
+    if (disposed || [...pending.values()].some(item => item.groupId === group.id)) return
+    const turn = group.agentTurns?.find(unfinished)
+    if (turn?.status !== 'waiting') return
+    turn.status = 'preparing'
+    const member = group.members.find(m => m.id === turn.memberId && m.isAgent)
+    // Capture before any await: even a failed route lookup is retryable with the
+    // exact same group transcript, attachments, task and persona after a reload.
+    if (member) turn.prompt ??= buildAgentPrompt(group, member)
+    const current = () => !disposed && group.agentTurns.includes(turn) && turn.status === 'preparing'
+    changed(group)
+    const timeout = setTimeout(() => fail(new Error('准备 Agent 会话超过 90 秒，未提交任务。')), 90000)
+    timers.set(turn, timeout)
+    function fail(error) {
+      if (!current()) return
+      clear(turn)
+      turn.status = 'error'
+      turn.detail = String(error?.message ?? error).slice(0, 1000)
+      group.messages.push({ id: turn.id, role: 'bot', agentLog: true, memberId: turn.memberId,
+        name: `${member?.name ?? 'Agent'} 执行过程`, emoji: '⚙️', status: 'error', errorDetail: turn.detail,
+        text: '⚠ Agent 启动失败', at: new Date().toISOString() })
+      changed(group)
+      setImmediate(() => advance(group))
+    }
+    async function launch() {
+      if (!member) throw new Error('Agent 成员已不存在。')
+      const agent = await prepareAgent(ctx, group, member, current, save)
+      if (!current()) return
+      const prompt = turn.prompt
+      const sessionId = agent.id
+      if (pending.has(sessionId) || ctx.agents.get(sessionId) !== agent || agent.status === 'running') throw new Error('会话已被占用或失效。')
+      const log = { id: turn.id, role: 'bot', agentLog: true, memberId: member.id,
+        name: `${member.name} 执行过程`, emoji: '⚙️', color: member.color, text: '', stream: '',
+        status: 'running', at: new Date().toISOString() }
+      group.messages.push(log)
+      turn.status = 'running'
+      turn.sessionId = sessionId
+      pending.set(sessionId, { groupId: group.id, memberId: member.id, tools: [], logId: turn.id, agent, confirmed: false })
+      try {
+        save() // Commit the dispatch boundary before the first possible side effect.
+        agent.followup(Object.freeze({ id: randomUUID(), role: 'user',
+          source: Object.freeze({ kind: 'user', rpcId: turn.id }),
+          content: Object.freeze([Object.freeze({ type: 'text', text: prompt })]) }))
+        changed(group)
+      } catch (error) {
+        if (pending.get(sessionId)?.logId === turn.id) finish(sessionId, 'error', String(error?.message ?? error))
+      }
+    }
+    void launch().catch(fail).finally(() => clear(turn))
+  }
+  function stop(group) {
+    for (const turn of group.agentTurns ?? []) {
+      if (!unfinished(turn)) continue
+      clear(turn)
+      if (activeTurn(turn)) {
+        turn.status = 'stopping'
+        turn.stopRequestedAt = Date.now()
+        turn.detail = '正在等待 DSH 确认停止。'
+      } else {
+        const member = group.members.find(item => item.id === turn.memberId)
+        if (member) turn.prompt ??= buildAgentPrompt(group, member)
+        turn.status = 'stopped'
+      }
+    }
+    changed(group)
+  }
+  return { advance, stop, dispose() {
+    disposed = true
+    for (const turn of timers.keys()) clear(turn)
+  } }
+}
+
 /**
  * Host plugin entry.
  * @param {object} ctx - Host context carrying `llm` and `webServer`.
  */
 export function apply(ctx) {
-  const state = loadState()
+  const archive = openArchive(stateFile(), normalizeGroup)
+  const state = archive.state
+  const revision = revisionClock()
+  let writeWarning = ''
+  if (archive.warning) ctx.logger.warn(archive.warning)
   const settings = loadSettings()
   const running = new Map()
   const agentPending = new Map()
@@ -1374,15 +1561,21 @@ export function apply(ctx) {
   const groupUnreadTimers = new Map()
   const groupUnreadNotify = new Map()
   const subscribers = new Map()
-  const restoreTimers = new Set()
   let catalogCache
   let clientReady
   let persistTimer
   let persistDirty = false
   /** Write the whole state now; failures stay host-side and retry on the next mutation. */
-  const writeState = () => {
+  const writeState = (forceBackup = false) => {
     persistDirty = false
-    if (saveState(state)) return true
+    try {
+      archive.save(forceBackup)
+      writeWarning = ''
+      return true
+    } catch (error) {
+      writeWarning = `群聊存档未写入：${error.message}`
+      ctx.logger.error(writeWarning)
+    }
     persistDirty = true
     ctx.logger.error('group-chat: could not persist state')
     return false
@@ -1397,6 +1590,7 @@ export function apply(ctx) {
   }
   /** Mark the state dirty and coalesce rapid Agent-log writes into one disk write. */
   const persist = () => {
+    if (closed || archive.readOnly) return
     persistDirty = true
     if (persistTimer !== undefined) return
     persistTimer = setTimeout(() => {
@@ -1404,27 +1598,75 @@ export function apply(ctx) {
       if (persistDirty) writeState()
     }, 250)
   }
+  let closed = false
+  function commit(forceBackup = false) {
+    if (!writeState(forceBackup)) throw new ApiError(503, writeWarning)
+  }
+  function checkpoint() {
+    if (!writeState()) throw new Error('群聊队列写入失败，未提交 Agent 任务。')
+  }
+  function scheduleChanged(group) {
+    if (closed) return
+    group.updatedAt = new Date().toISOString()
+    if (!writeState()) persist()
+    broadcast({ type: 'schedule', groupId: group.id })
+    if (!scheduled(group) && !running.has(group.id)) scheduleGroupUnread(group.id, !group.agentTurns?.some(turn => turn.status === 'stopped'))
+  }
+  const scheduler = createScheduler({ ctx, pending: agentPending, save: checkpoint, changed: scheduleChanged, finish: finishAgentTurn })
+  // A missed turn/end must not strand the remaining members. Never time out a live Agent.
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      for (const [id, record] of agentPending) {
+        const agent = ctx.agents.get(id)
+        const group = state.groups.find(item => item.id === record.groupId)
+        const turn = group?.agentTurns.find(item => item.id === record.logId)
+        if (!agent || agent !== record.agent) {
+          finishAgentTurn(id, 'error', '会话实例已更换，执行结果待核对。', false)
+          continue
+        }
+        if (agent.status === 'running' || queuedInput(agent, record.logId)) {
+          if (record.confirmed && !ownsTurn(record, agent)) {
+            finishAgentTurn(id, 'error', '原回合已不再活动，未接管后续任务。', false)
+            continue
+          }
+          if (turn?.status === 'stopping' && Date.now() - turn.stopRequestedAt > 15000) {
+            stopFailed(group, turn, '等待 DSH 结束事件超时，请重试停止。')
+          }
+          record.idleSince = undefined
+          continue
+        }
+        if (agent.status === 'idle' && ['stopping', 'stop-failed'].includes(turn?.status)) {
+          finishAgentTurn(id, 'stopped', '已确认会话空闲。')
+          continue
+        }
+        record.idleSince ??= Date.now()
+        if (Date.now() - record.idleSince > 5000) finishAgentTurn(id, 'error', '会话已空闲但未收到结束事件，请核对结果。')
+      }
+    }, 3000)
+    return () => clearInterval(timer)
+  }, 'group-chat: reconcile idle agents')
   const restoredAgentLogs = restoreInterruptedAgentLogs(
     state,
     agentPending,
     sessionId => ctx.get('agents')?.get?.(sessionId),
+    session => ctx.agents.turnBoundaryOf(session),
   )
-  if (restoredAgentLogs.changed) {
+  for (const group of state.groups) restoreSchedule(group, agentPending)
+  if (restoredAgentLogs.changed || state.groups.some(group => group.agentTurns?.length)) {
     if (!writeState()) ctx.logger.error('group-chat: could not persist repaired Agent logs')
   }
   if (restoredAgentLogs.restored > 0) {
     ctx.logger.info(`group-chat: resumed ${restoredAgentLogs.restored} Agent log(s) after reload`)
-    const timer = setTimeout(() => {
-      restoreTimers.delete(timer)
-      for (const [sessionId, pending] of [...agentPending]) {
-        if (pending.restored !== true) continue
-        const agent = ctx.get('agents')?.get?.(sessionId)
-        if (agent?.status === 'running') continue
-        finishAgentTurn(sessionId, 'error', '插件重载后未收到 turn/end')
-      }
-    }, 5000)
-    restoreTimers.add(timer)
   }
+  setImmediate(() => {
+    if (closed || archive.readOnly) return
+    for (const [id, record] of agentPending) {
+      const group = state.groups.find(item => item.id === record.groupId)
+      const turn = group?.agentTurns.find(item => item.id === record.logId)
+      if (turn?.status === 'stopping') cancelAgentSession(id, record, group)
+    }
+    for (const group of state.groups) scheduler.advance(group)
+  })
   void attachBoundAgentSessions(ctx, state)
     .then(count => {
       if (count > 0) ctx.logger.info(`group-chat: attached ${count} existing Agent session(s) to workspaces`)
@@ -1446,7 +1688,7 @@ export function apply(ctx) {
 
   /** Broadcast one event to every connected browser. */
   function broadcast(event) {
-    const payload = `event: chat\ndata: ${JSON.stringify(event)}\n\n`
+    const payload = `event: chat\ndata: ${JSON.stringify({ ...event, revision: revision() })}\n\n`
     for (const response of subscribers.keys()) {
       try {
         response.write(payload)
@@ -1682,19 +1924,50 @@ export function apply(ctx) {
     return undefined
   }
 
-  /** Cancel one live DSH Agent turn through the Agent service. */
-  function cancelAgentSession(sessionId) {
-    if (sessionId.length === 0) return
+  function ownsTurn(record, agent) {
+    if (!record?.confirmed || !agent || record.agent !== agent || agent.status !== 'running') return false
+    const boundary = ctx.agents.turnBoundaryOf(agent.session)
+    return boundary.openTurnStartSeq != null && boundary.lastTurn === record.turn
+  }
+
+  function stopFailed(group, turn, reason) {
+    turn.status = 'stop-failed'
+    turn.detail = `停止未确认：${reason}`.slice(0, 1000)
+    scheduleChanged(group)
+    return turn.detail
+  }
+
+  /** A cancellation request is not confirmation. DSH cancel is synchronous but its driver drains later. */
+  function cancelAgentSession(sessionId, record, group) {
+    const turn = group.agentTurns.find(item => item.id === record.logId)
+    if (!turn) return '找不到待停止的调度记录。'
+    const agent = ctx.agents.get(sessionId)
+    if (record.agent !== agent || !agent) return stopFailed(group, turn, '会话实例已改变，未取消其他任务。')
     try {
-      const agent = ctx.get('agents')?.get?.(sessionId)
-      agent?.cancel?.({ kind: 'user' }, { keepInbox: true })
-    } catch {
-      // The session may already be idle or gone; cancellation is best effort.
+      const input = queuedInput(agent, record.logId)
+      if (input) {
+        // Remove precisely our queued input. cancel({keepInbox:false}) would clear unrelated work too.
+        if (!agent.inbox.remove(input.id)) return stopFailed(group, turn, '排队任务已变更，请重试。')
+        finishAgentTurn(sessionId, 'stopped', '已移除尚未执行的任务。', false)
+        return
+      }
+      if (agent.status === 'idle') {
+        finishAgentTurn(sessionId, 'stopped', '会话已空闲，未收到结束记录。')
+        return
+      }
+      if (!record.confirmed) return // The input may be between claim and user/message. Cancel on admission.
+      if (!ownsTurn(record, agent)) return stopFailed(group, turn, '尚未确认本轮归属，未取消其他任务。')
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+    } catch (error) {
+      if (agentPending.get(sessionId) === record) return stopFailed(group, turn, String(error?.message ?? error))
+      return
     }
+    if (agentPending.get(sessionId) === record && agent.status === 'idle') finishAgentTurn(sessionId, 'stopped', '已确认会话停止。')
   }
 
   /** Refuse structural edits while a tracked Agent turn still owns part of the room. */
   function requireNoAgentTurn(group) {
+    if (scheduled(group)) throw new ApiError(409, '这个群的 Agent 还在执行，请先停止。')
     for (const pending of agentPending.values()) {
       if (pending.groupId === group.id) throw new ApiError(409, '这个群的 Agent 还在执行，请先停止。')
     }
@@ -1722,6 +1995,7 @@ export function apply(ctx) {
       }
       const group = state.groups.find(candidate => candidate.id === groupId)
       if (group === undefined) { log(`unread-skip-missing ${groupId}`); return }
+      if (scheduled(group)) return
       if (group.unread !== true) {
         group.unread = true
         persist()
@@ -1797,7 +2071,7 @@ export function apply(ctx) {
   }
 
   /** Finish one Agent turn and release its typing indicator. */
-  function finishAgentTurn(sessionId, note, detail = '') {
+  function finishAgentTurn(sessionId, note, detail = '', archive = true) {
     const pending = agentPending.get(sessionId)
     if (pending === undefined) return
     const owner = agentOwner(sessionId)
@@ -1805,19 +2079,31 @@ export function apply(ctx) {
     if (owner !== undefined) {
       const message = owner.group.messages.find(candidate => candidate.id === pending.logId)
       if (message !== undefined) {
-        message.status = note === 'error' ? 'error' : 'done'
+        message.status = note
         message.stream = ''
         if (detail.length > 0) message.errorDetail = detail.slice(0, 1000)
-        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${note === 'error' ? '⚠ 执行中断或失败' : '✓ 执行完成'}`.slice(-12_000)
+        const label = { error: '⚠ 执行中断或失败', stopped: '已停止', limited: '⚠ 输出达到上限，请核对结果', done: '✓ 执行完成' }
+        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${label[note]}`.slice(-12_000)
         owner.group.updatedAt = new Date().toISOString()
         persist()
         broadcast({ type: 'agent-log', groupId: owner.group.id, message })
       }
+      const turn = owner.group.agentTurns?.find(item => item.id === pending.logId)
+      if (turn && activeTurn(turn)) {
+        turn.status = note
+        delete turn.stopRequestedAt
+        delete turn.detail
+        if (note === 'done') delete turn.prompt
+        if (detail) turn.detail = detail.slice(0, 1000)
+      }
+      scheduleChanged(owner.group)
+      setImmediate(() => scheduler.advance(owner.group))
       broadcast({ type: 'agent-end', groupId: owner.group.id, memberId: owner.member.id, sessionId })
-      scheduleGroupUnread(owner.group.id)
       const registry = ctx.get('workspaceRegistry')
-      if (typeof registry?.archiveSession === 'function') {
-        void registry.archiveSession(sessionId).catch(() => {})
+      if (archive && typeof registry?.archiveSession === 'function') {
+        void registry.archiveSession(sessionId).catch(error => {
+          if (!closed && !String(error).includes('workspace/session-active')) ctx.logger.warn(`群聊归档失败：${String(error)}`)
+        })
       }
     }
   }
@@ -1826,54 +2112,16 @@ export function apply(ctx) {
    * Answer one user message, streaming every bot turn and following bot
    * mentions through a bounded discussion queue.
    * @param {object} group - room receiving the message.
-   * @param {string} messageText - user text.
-   * @param {string[]} mentionIds - explicitly mentioned member ids.
-   * @param {object[]} attachments - uploaded files attached to the message.
-   * @param {AbortSignal} signal - cancellation from the HTTP request.
-   * @returns {Promise<void>} resolution after the discussion settles.
+   * @param {object[]} responders - ordinary bots selected for this message.
+   * @param {AbortSignal} signal - cancellation from the room.
    */
-  async function answer(group, messageText, mentionIds, attachments, signal) {
-    if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，请稍候。')
+  async function answer(group, responders, signal) {
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal.addEventListener('abort', abort, { once: true })
     running.set(group.id, controller)
     const fallbackRoot = defaultRoot()
     try {
-      const mentioned = group.members.filter(member => mentionIds.includes(member.id))
-      let responders
-      if (mentioned.length > 0) responders = mentioned
-      else if (group.mode === 'all') responders = group.members
-      else if (group.mode === 'mention') responders = []
-      else responders = [leadOf(group)]
-      const hadResponders = responders.length > 0
-      responders = responders.filter(member => member.isAgent !== true)
-      group.messages.push({
-        id: randomUUID(),
-        role: 'user',
-        name: '我',
-        emoji: '🙂',
-        text: messageText,
-        ...attachments.length > 0 ? { attachments } : {},
-        at: new Date().toISOString(),
-      })
-      group.updatedAt = new Date().toISOString()
-      persist()
-      if (responders.length === 0) {
-        if (!hadResponders && group.mode === 'mention') {
-          group.messages.push({
-            id: randomUUID(),
-            role: 'system',
-            name: '系统',
-            emoji: '💬',
-            text: '这个群设置为「仅 @ 回复」，请用 @ 点名一位成员。',
-            at: new Date().toISOString(),
-          })
-          group.updatedAt = new Date().toISOString()
-          persist()
-        }
-        return
-      }
       const maxRounds = Math.max(1, ...responders.map(bot => bot.replyRounds ?? 1))
       const queue = []
       for (let round = 0; round < maxRounds; round += 1) {
@@ -1941,7 +2189,8 @@ export function apply(ctx) {
           break
         }
         for (const member of mentionedMembersIn(result.text, group.members)) {
-          if (member.id === bot.id) continue
+          // Bot-generated mentions must never grant a new Agent tool execution.
+          if (member.isAgent || member.id === bot.id) continue
           if (botTurns + queue.length >= cap) {
             dropped = true
             break
@@ -1959,19 +2208,25 @@ export function apply(ctx) {
     } finally {
       signal.removeEventListener('abort', abort)
       running.delete(group.id)
-      scheduleGroupUnread(group.id, !controller.signal.aborted)
-      persist()
+      if (!closed) {
+        broadcast({ type: 'schedule', groupId: group.id })
+        scheduleGroupUnread(group.id, !controller.signal.aborted)
+        persist()
+      }
     }
   }
 
   /** Public state plus plugin-update and live-run information. */
-  const snapshotState = () => {
-    const base = publicState(state)
+  const snapshotState = limits => {
+    const base = publicState(state, limits)
+    base.revision = revision()
+    base.readOnly = archive.readOnly
+    base.storageWarning = [archive.warning, writeWarning].filter(Boolean).join(' ')
     return {
       ...base,
       groups: base.groups.map(group => ({
         ...group,
-        running: running.has(group.id),
+        running: running.has(group.id) || scheduled(group),
         agentPending: [...agentPending.values()]
           .filter(pending => pending.groupId === group.id)
           .map(pending => ({ memberId: pending.memberId, logId: pending.logId })),
@@ -1991,15 +2246,61 @@ export function apply(ctx) {
    */
   async function dispatch(payload, signal) {
     const action = text(payload?.action, 40)
+    if (closed) throw new ApiError(503, '群聊正在重载，请稍后重试。')
     if (action === 'state') {
+      const models = await catalog()
       return {
         ok: true,
         version: PLUGIN_VERSION,
-        state: snapshotState(),
-        models: await catalog(),
+        scheduler: 1,
+        state: snapshotState(payload.limits),
+        models,
         defaultRoot: defaultRoot(),
         clientReady,
       }
+    }
+    if (action === 'export') {
+      if (archive.readOnly) throw new ApiError(503, archive.warning)
+      return { ok: true, archive: { version: 1, groups: state.groups.map(({ receipts, agentTurns, ...group }) => ({
+        ...group, members: group.members.map(member => ({ ...member, sessionId: '' })),
+      })) } }
+    }
+    if (!['client-ready', 'client-error', 'approval-decision', 'stop', 'agent-status'].includes(action)) {
+      try { archive.ensureWritable() } catch (error) { throw new ApiError(503, error.message) }
+    }
+    if (action === 'backup') {
+      try { return { ok: true, path: archive.backup() } }
+      catch (error) { throw new ApiError(503, `备份失败：${error.message}`) }
+    }
+    if (action === 'import') {
+      if (Buffer.byteLength(JSON.stringify(payload.archive ?? null)) > 32 * 1024 * 1024) throw new ApiError(413, '导入文件不能超过 32 MiB。')
+      let imported
+      try { imported = decodeArchive(payload.archive, normalizeGroup) }
+      catch (error) { throw new ApiError(400, `导入失败：${error.message}`) }
+      if (!imported.groups.length) throw new ApiError(400, '存档中没有群聊。')
+      const previous = state.groups
+      state.groups = [...previous]
+      for (const group of imported.groups) {
+        group.id = randomUUID()
+        group.name = forkName(group.name, state.groups)
+        group.agentTurns = []
+        group.receipts = []
+        group.autoApprove = false
+        group.allowShell = false
+        for (const member of group.members) member.sessionId = ''
+        for (const message of group.messages) {
+          delete message.requestId
+          delete message.digest
+          if (message.agentLog && message.status === 'running') {
+            message.status = 'error'
+            message.errorDetail = '导入的历史记录，不会重新执行。'
+          }
+        }
+        state.groups.push(group)
+      }
+      try { commit(true) } catch (error) { state.groups = previous; throw error }
+      broadcast({ type: 'schedule' })
+      return { ok: true, state: snapshotState() }
     }
     if (action === 'approval-decision') {
       const id = text(payload.id, 100)
@@ -2129,20 +2430,6 @@ export function apply(ctx) {
       openLocalFile(target)
       return { ok: true, path: target }
     }
-    if (action === 'truncate') {
-      const group = requireGroup(text(payload.groupId, 80))
-      if (running.has(group.id)) throw new ApiError(409, '请先停止当前回复再编辑消息。')
-      requireNoAgentTurn(group)
-      const messageId = text(payload.messageId, 100)
-      const index = group.messages.findIndex(message => message.id === messageId)
-      if (index < 0 || group.messages[index].role !== 'user') {
-        throw new ApiError(404, '找不到这条用户消息。')
-      }
-      group.messages = group.messages.slice(0, index)
-      group.updatedAt = new Date().toISOString()
-      persist()
-      return { ok: true, state: snapshotState(), models: knownCatalog() }
-    }
     if (action === 'read') {
       const group = requireGroup(text(payload.groupId, 80))
       if (group.unread === true) {
@@ -2154,7 +2441,8 @@ export function apply(ctx) {
     if (action === 'create') {
       const group = cleanGroupInput(payload.group, undefined)
       state.groups.push(group)
-      persist()
+      try { commit() } catch (error) { state.groups.pop(); throw error }
+      broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), groupId: group.id, models: knownCatalog() }
     }
     if (action === 'update') {
@@ -2165,15 +2453,14 @@ export function apply(ctx) {
       const updated = cleanGroupInput({ ...group, ...input }, group)
       const index = state.groups.findIndex(candidate => candidate.id === group.id)
       state.groups[index] = updated
-      persist()
+      try { commit(group.workspace !== updated.workspace) } catch (error) { state.groups[index] = group; throw error }
+      broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), groupId: updated.id, models: knownCatalog() }
     }
     if (action === 'fork-group') {
       const source = requireGroup(text(payload.groupId, 80))
+      requireNoAgentTurn(source)
       if (running.has(source.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能分叉。')
-      for (const pending of agentPending.values()) {
-        if (pending.groupId === source.id) throw new ApiError(409, '这个群的 Agent 还在执行，暂时不能分叉。')
-      }
       const messageId = text(payload.messageId, 100)
       const index = source.messages.findIndex(message => message.id === messageId)
       if (index < 0) throw new ApiError(404, '消息不存在。')
@@ -2184,7 +2471,7 @@ export function apply(ctx) {
         return { ...member, id, sessionId: '' }
       })
       const messages = source.messages.slice(0, index + 1).map(message => {
-        const { memberId, ...rest } = message
+        const { memberId, requestId, digest, ...rest } = message
         return {
           ...rest,
           id: randomUUID(),
@@ -2208,135 +2495,105 @@ export function apply(ctx) {
         updatedAt: now,
       }
       state.groups.push(group)
-      persist()
+      try { commit() } catch (error) { state.groups.pop(); throw error }
+      broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), groupId: group.id, models: knownCatalog() }
     }
     if (action === 'delete') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能删除。')
       requireNoAgentTurn(group)
+      const previous = state.groups
       state.groups = state.groups.filter(candidate => candidate.id !== group.id)
-      persist()
+      try { commit(true) } catch (error) { state.groups = previous; throw error }
+      broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'clear') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能清空。')
       requireNoAgentTurn(group)
+      const previous = { ...group }
+      group.agentTurns = []
       group.messages = []
       group.updatedAt = new Date().toISOString()
-      persist()
+      try { commit(true) } catch (error) { Object.assign(group, previous); throw error }
+      broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
     if (action === 'stop') {
       const group = requireGroup(text(payload.groupId, 80))
+      scheduler.stop(group)
       running.get(group.id)?.abort()
+      const failures = []
       for (const [sessionId, pending] of [...agentPending]) {
         if (pending.groupId !== group.id) continue
-        cancelAgentSession(sessionId)
-        finishAgentTurn(sessionId, 'error', '已停止')
+        const failure = cancelAgentSession(sessionId, pending, group)
+        if (failure) failures.push(failure)
       }
       for (const pending of [...approvalPending.values()]) {
         if (pending.groupId === group.id) pending.finish('cancelled')
       }
-      return { ok: true, state: snapshotState(), models: knownCatalog() }
+      if (failures.length) throw new ApiError(409, failures.join('；'))
+      return { ok: true, stopping: scheduled(group) || running.has(group.id), state: snapshotState(), models: knownCatalog() }
     }
-    if (action === 'bind-agent-session') {
+    if (action === 'retry-agent') {
       const group = requireGroup(text(payload.groupId, 80))
-      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
-      if (member === undefined) throw new ApiError(404, '成员不存在。')
-      const sessionId = text(payload.sessionId, 100)
-      if (sessionId.length === 0) throw new ApiError(400, '会话 id 不能为空。')
-      const live = ctx.sessions?.get?.(sessionId)
-      let exists = live !== undefined
-      let origin = live?.header?.origin
-      if (!exists) {
-        const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
-        const stored = typeof persistence?.stat === 'function' ? await persistence.stat(sessionId) : undefined
-        exists = stored !== undefined
-        origin = stored?.header?.origin
-      }
-      if (!exists) throw new ApiError(400, '找不到这个 DSH 会话，可能已被删除。')
-      if (origin === 'subagent') throw new ApiError(400, '子代理会话不能绑定为群成员。')
-      for (const candidate of state.groups) {
-        for (const other of candidate.members) {
-          if (other.isAgent !== true || other.sessionId !== sessionId) continue
-          if (candidate.id === group.id && other.id === member.id) continue
-          throw new ApiError(409, '这个会话已经绑定到其他成员。')
-        }
-      }
-      member.isAgent = true
-      member.sessionId = sessionId
-      persist()
-      return { ok: true, state: snapshotState(), models: knownCatalog() }
-    }
-    if (action === 'attach-agent-session') {
-      const group = requireGroup(text(payload.groupId, 80))
-      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
-      const sessionId = text(payload.sessionId, 100)
-      if (member === undefined || member.isAgent !== true || member.sessionId !== sessionId) {
-        throw new ApiError(400, 'Agent 成员没有绑定到该会话。')
-      }
-      try {
-        return { ok: true, ...(await attachAgentToWorkspace(ctx, group, sessionId)) }
-      } catch (error) {
-        if (error instanceof ApiError) throw error
-        const message = error instanceof Error ? error.message : String(error)
-        throw new ApiError(409, `Agent 会话未能挂入群工作区：${message}`)
-      }
-    }
-    if (action === 'agent-start') {
-      const group = requireGroup(text(payload.groupId, 80))
-      const member = group.members.find(candidate => candidate.id === text(payload.memberId, 80))
-      const sessionId = text(payload.sessionId, 100)
-      if (member === undefined || member.isAgent !== true || member.sessionId !== sessionId) {
-        throw new ApiError(400, 'Agent 成员没有绑定到该会话。')
-      }
-      const existing = agentPending.get(sessionId)
-      if (existing !== undefined) return { ok: true, logId: existing.logId }
-      const logId = randomUUID()
-      const log = {
-        id: logId,
-        role: 'bot',
-        agentLog: true,
-        memberId: member.id,
-        name: `${member.name} 执行过程`,
-        emoji: '⚙️',
-        color: member.color,
-        text: '',
-        stream: '',
-        status: 'running',
-        at: new Date().toISOString(),
-      }
-      group.messages.push(log)
-      group.updatedAt = new Date().toISOString()
-      persist()
-      broadcast({ type: 'agent-log', groupId: group.id, message: log })
-      agentPending.set(sessionId, { groupId: group.id, memberId: member.id, tools: [], logId, turn: undefined })
-      return { ok: true, logId }
-    }
-    if (action === 'agent-end') {
-      const sessionId = text(payload.sessionId, 100)
-      finishAgentTurn(sessionId, 'error', text(payload.detail, 1000))
-      agentPending.delete(sessionId)
-      return { ok: true }
+      requireNoAgentTurn(group)
+      if (running.has(group.id)) throw new ApiError(409, '请等待本轮结束。')
+      const turns = group.agentTurns ?? []
+      const index = turns.findIndex(item => item.id === payload.turnId && ['error', 'stopped', 'limited'].includes(item.status))
+      if (index < 0) throw new ApiError(409, '该回合已更新或不可重试。')
+      const previous = turns[index]
+      const { memberId, round, prompt } = previous
+      if (typeof prompt !== 'string' || !prompt) throw new ApiError(409, '该旧回合没有保存任务快照，请重新发送。')
+      turns[index] = { id: randomUUID(), memberId, round, status: 'waiting', prompt }
+      try { commit() } catch (error) { turns[index] = previous; throw error }
+      scheduler.advance(group)
+      return { ok: true, state: snapshotState() }
     }
     if (action === 'send') {
+      if (payload.scheduler !== 1) throw new ApiError(409, '群聊调度已升级，请刷新页面后再发送。')
       const group = requireGroup(text(payload.groupId, 80))
+      if (payload.text?.length > MAX_USER_MESSAGE) throw new ApiError(400, '消息超过 200,000 字符，未发送。')
       const messageText = text(payload.text, MAX_USER_MESSAGE)
       if (messageText.length === 0) throw new ApiError(400, '消息不能为空。')
-      if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，请稍候。')
-      const mentionIds = Array.isArray(payload.mentions)
-        ? payload.mentions.map(value => text(value, 80)).filter(Boolean)
-        : []
-      const attachments = Array.isArray(payload.attachments)
-        ? payload.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10)
-        : []
-      // Normal bots keep running after this response; otherwise one slow model
-      // or tool loop turned the HTTP request into a multi-minute fetch that a
-      // page reload could abort before the client ever started Agent turns.
+      const requestId = payload.requestId ?? ''
+      if (typeof requestId !== 'string' || requestId.length > 128 || requestId.trim() !== requestId) throw new ApiError(400, '发送编号无效。')
+      const mentions = payload.mentions ?? []
+      if (!Array.isArray(mentions) || mentions.some(id => typeof id !== 'string' || !id)) throw new ApiError(400, '点名格式无效。')
+      const files = payload.attachments ?? []
+      if (!Array.isArray(files) || files.length > 10) throw new ApiError(400, '每条消息最多 10 个附件。')
+      const attachments = files.map(normalizeAttachment)
+      if (attachments.some(item => !item)) throw new ApiError(400, '附件无效，请重新选择。')
+      const digest = deliveryKey({ ...payload, text: messageText, attachments: files })
+      const receipt = receiptFor(group, requestId)
+      if (receipt) {
+        if (receipt.digest !== digest) throw new ApiError(409, '发送编号与原消息内容不匹配。')
+        return { ok: true, duplicate: true, requestId, state: snapshotState() }
+      }
+      if (running.has(group.id) || scheduled(group) || [...agentPending.values()].some(item => item.groupId === group.id)) {
+        const error = new ApiError(409, '这个群正在生成回复，请稍候。')
+        error.code = 'GROUP_BUSY'
+        throw error
+      }
+      const mentioned = group.members.filter(member => mentions.includes(member.id))
+      if (mentioned.length !== new Set(mentions).size) throw new ApiError(409, '指定的成员已变更，请重新点名后发送。')
+      if (!mentions.length && group.mode === 'mention') throw new ApiError(400, '请先 @ 指定成员。')
+      const responders = mentioned.length ? mentioned : group.mode === 'all' ? group.members : [leadOf(group)]
+      let editIndex
+      if (payload.editMessageId != null) {
+        editIndex = group.messages.findIndex(m => m.id === payload.editMessageId && m.role === 'user')
+        if (editIndex < 0) throw new ApiError(409, '原消息已变更，请刷新。')
+      }
+      const turns = planAgentTurns(responders)
+      commitMessage(group, { text: messageText, attachments, requestId, digest, editIndex }, turns, commit)
+      if (turns.length) scheduler.advance(group)
+      const bots = responders.filter(member => !member.isAgent)
+      if (!bots.length) return { ok: true, requestId, state: snapshotState(), models: knownCatalog() }
+      // The request lifetime does not own either background queue.
       const controller = new AbortController()
-      void answer(group, messageText, mentionIds, attachments, controller.signal).catch(error => {
+      void answer(group, bots, controller.signal).catch(error => {
         ctx.logger.error('group-chat: background answer failed')
         ctx.logger.error(error)
         const current = state.groups.find(candidate => candidate.id === group.id)
@@ -2356,7 +2613,8 @@ export function apply(ctx) {
           broadcast({ type: 'notice', groupId: current.id, text: notice.text })
         }
       })
-      return { ok: true, state: snapshotState(), models: knownCatalog() }
+      broadcast({ type: 'schedule', groupId: group.id })
+      return { ok: true, requestId, state: snapshotState(), models: knownCatalog() }
     }
     throw new ApiError(400, `未知操作：${action || '(空)'}`)
   }
@@ -2422,7 +2680,7 @@ export function apply(ctx) {
             : '群聊服务暂时不可用，请稍后重试。'
           if (!(error instanceof ApiError)) ctx.logger.warn('group-chat: request failed')
           if (!(error instanceof ApiError)) ctx.logger.warn(error)
-          respond(res, status, { ok: false, error: message })
+          respond(res, status, { ok: false, error: message, code: error instanceof ApiError ? error.code : undefined })
         } finally {
           res.off('close', close)
         }
@@ -2571,6 +2829,8 @@ export function apply(ctx) {
   })
   ctx.effect(() => removeEvents, 'group-chat: SSE route')
   ctx.effect(() => () => {
+    closed = true
+    scheduler.dispose()
     for (const controller of running.values()) controller.abort()
     // Live DSH Agent turns are intentionally left running: the next apply
     // resumes their room log through `restoreInterruptedAgentLogs`.
@@ -2578,8 +2838,6 @@ export function apply(ctx) {
     for (const timer of groupUnreadTimers.values()) clearTimeout(timer)
     groupUnreadTimers.clear()
     groupUnreadNotify.clear()
-    for (const timer of restoreTimers) clearTimeout(timer)
-    restoreTimers.clear()
     flushPersist()
     for (const [response, ping] of subscribers) {
       clearInterval(ping)
@@ -2594,7 +2852,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     const sessionId = String(agent?.session?.id ?? '')
     const pending = agentPending.get(sessionId)
-    if (pending === undefined) return
+    if (!ownsTurn(pending, agent)) return
     const owner = agentOwner(sessionId)
     const log = owner?.group.messages.find(candidate => candidate.id === pending.logId)
     if (owner === undefined || log === undefined) return
@@ -2653,11 +2911,30 @@ export function apply(ctx) {
         showWindowsNotification('DSH · 需要你的选择', prompt.slice(0, 200), true, { kind: 'session', sessionId })
       }
     }
-    if (!agentPending.has(sessionId)) return
+    const record = agentPending.get(sessionId)
+    if (!record || record.agent.session !== session || ctx.agents.get(sessionId) !== record.agent) return
     if (event.type === 'turn/start') {
-      const pending = agentPending.get(sessionId)
-      if (pending !== undefined) pending.turn = event.data?.turn
+      if (record.turn !== undefined && event.data.turn !== record.turn) {
+        finishAgentTurn(sessionId, 'error', '会话已进入其他回合，未接管其执行。', false)
+      } else record.turn = event.data.turn
+      return
     }
+    if (event.type === 'user/message' && event.data?.source?.rpcId === record.logId) {
+      const boundary = ctx.agents.turnBoundaryOf(session)
+      if (boundary.openTurnStartSeq == null || (record.turn !== undefined && boundary.lastTurn !== record.turn)) return
+      record.turn = boundary.lastTurn
+      record.confirmed = true
+      const owner = agentOwner(sessionId)
+      const turn = owner?.group.agentTurns?.find(item => item.id === record.logId)
+      if (turn) {
+        turn.dshTurn = record.turn
+        turn.rpcConfirmed = true
+        persist()
+        if (turn.status === 'stopping') cancelAgentSession(sessionId, record, owner.group)
+      }
+      return
+    }
+    if (event.type !== 'turn/end' && !ownsTurn(record, record.agent)) return
     if (event.type === 'assistant/message') appendAgentMessage(sessionId, event)
     else if (event.type === 'tool/call') {
       const pending = agentPending.get(sessionId)
@@ -2676,17 +2953,24 @@ export function apply(ctx) {
       appendAgentLog(sessionId, `↳ ${result.slice(0, 500)}${event.data?.message?.isError === true ? ' [error]' : ''}`)
     } else if (event.type === 'turn/end') {
       const pending = agentPending.get(sessionId)
-      if (pending?.turn !== undefined && event.data?.turn !== undefined && pending.turn !== event.data.turn) return
-      finishAgentTurn(sessionId, event.data?.reason?.kind === 'error'
-        || event.data?.reason?.kind === 'aborted'
-        || event.data?.reason?.kind === 'blocked' ? 'error' : 'done',
-      String(event.data?.reason?.error?.message ?? event.data?.reason?.error ?? ''))
+      if (pending.turn === undefined || event.data?.turn !== pending.turn) return
+      const reason = event.data.reason
+      const kind = reason?.kind
+      if (kind === 'completed' && pending.confirmed) finishAgentTurn(sessionId, 'done')
+      else if (kind === 'aborted') finishAgentTurn(sessionId, 'stopped', 'DSH 已确认取消。')
+      else if (kind === 'max-tokens') finishAgentTurn(sessionId, 'limited', '输出达到上限，请核对结果后再重试。')
+      else {
+        const fallback = { blocked: '执行被阻止。', interrupted: '执行中断。', forked: '回合已分叉。', completed: '未确认本轮任务已被接收。' }
+        finishAgentTurn(sessionId, 'error', String(reason?.error?.message ?? reason?.failure?.message ?? reason?.error
+          ?? fallback[kind] ?? `无法确认回合结果：${kind ?? '未知'}`), pending.confirmed)
+      }
     }
   }), 'group-chat: agent session events')
   ctx.effect(() => ctx.on('approval/request', (request, next) => {
     const sessionId = String(request?.agent?.session?.id ?? '')
     const owner = agentOwner(sessionId)
-    if (owner === undefined) return next()
+    if (owner === undefined || !ownsTurn(agentPending.get(sessionId), request.agent)) return next()
+    if (owner.group.agentTurns.some(item => ['stopping', 'stop-failed'].includes(item.status))) return 'cancelled'
     if (owner.group.autoApprove === true) return 'allowed-once'
     const id = randomUUID()
     const detail = {
@@ -2741,5 +3025,5 @@ export function apply(ctx) {
   ctx.effect(() => ctx.on('llm/adapters-updated', () => {
     catalogCache = undefined
   }), 'group-chat: invalidate model catalog')
-  ctx.logger.info(`group-chat: ready at ${API_PATH}`)
+  ctx.logger.info(`group-chat ${PLUGIN_VERSION}: Host scheduler ready at ${API_PATH}`)
 }

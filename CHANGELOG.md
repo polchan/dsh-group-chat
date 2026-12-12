@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here.
 
+## v0.18.1
+
+- Validate archives before loading, keep five rotating backups plus manual copies, recover without replaying old work, and lock unsafe writes. Add copy-only import and full history export.
+- Check RPC and turn ownership, confirm cancellation, archive late creations, detach changed workspaces, distinguish output limits and freeze retry prompts.
+- Persist per-room drafts, attachments and outboxes. Commit messages and edits before acknowledgment, deduplicate requests and reject invalid mentions.
+- Reconcile revisioned snapshots with streams, page history and retain scroll position while reading earlier messages.
+
+## v0.18.0
+
+- Move Agent dispatch to a persistent Host queue, independent of panel lifetime. Restore active sessions, resume waiting rounds, and never silently replay uncertain submissions.
+- Verify every Agent model route without changing the global default, isolate failures, and block ordinary bot mentions from impersonating Agents.
+- Show per-round status, stop the full schedule and retry individual failed/stopped rounds. Refresh clients after upgrading both halves.
+
 ## v0.17.5
 
 - Run normal-bot turns in the background: `send` now returns immediately after storing the user message, instead of holding the HTTP request for the whole tool loop. A page reload or five-minute fetch failure no longer aborts the request before the client starts Agent turns.
