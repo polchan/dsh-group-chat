@@ -72,7 +72,7 @@ test('removed or partially missing mentions fail closed without truncating histo
 
 test('replace history and attachments in one commit; late duplicate cannot truncate again', async t => {
   const { api, disk } = fixture(t)
-  const request = { requestId: 'edited', text: '已编辑', editMessageId: 'm95', attachments: [{ id: 'file', name: '稿件', path: 'test.txt' }] }
+  const request = { requestId: 'edited', text: '已编辑', editMessageId: 'm95', editTailId: 'm119', attachments: [{ id: 'file', name: '稿件', path: 'test.txt' }] }
   assert.equal((await api('send', request)).ok, true)
   const messages = disk().groups[0].messages
   assert.equal(messages.length, 96)
@@ -109,4 +109,10 @@ test('history pages use monotonically ordered revisions; export always includes 
   assert.equal(copy.autoApprove, false)
   assert.equal((await api('import', {archive: {groups: null}})).ok, false)
   assert.equal(disk().groups.length, 2)
+})
+
+test('Host and panel use identical mention parsing rules', () => {
+  const parser = file => readFileSync(new URL(file, import.meta.url), 'utf8').replace(/\r/g,'')
+    .match(/^( *)function parseMentions\(text, members\) \{[\s\S]*?^\1\}/m)[0].split('\n').map(line => line.trim()).join('\n')
+  assert.equal(parser('../index.js'), parser('../client.js'))
 })

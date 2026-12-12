@@ -75,3 +75,15 @@ test('valid manual backup is used when the primary and newest auto copy are corr
   assert.equal(restored.state.groups[0].name, 'manual')
   assert.match(restored.warning, /manual-/)
 })
+
+test('rotation rechecks changed snapshots and never counts a broken copy toward five', t => {
+  const { dir, open } = fixture(t)
+  const store = open()
+  store.state.groups.push(room())
+  store.save()
+  for (let i = 0; i < 5; ++i) store.save(true)
+  const newest = readdirSync(dir).sort().at(-1)
+  writeFileSync(join(dir, newest), '{')
+  store.save(true)
+  assert.equal(readdirSync(dir).filter(name => name !== newest).length, 5)
+})

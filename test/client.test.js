@@ -6,10 +6,10 @@ import { setImmediate as tick } from 'node:timers/promises'
 
 // Exercise the production closure without a browser, profile, network or React dependency.
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  .replace('      if (loading) {', `      return { send, selectRoom, draft, setDraft, attachments, setAttachments, queued, uploadFiles,
-        editUserMessage, editMessageId, runQueuedNow, group, applyPayload, loadOlder, refresh, error }
+  .replace('      if (loading) {', `      if (!props.full) return { send, selectRoom, draft, setDraft, attachments, setAttachments, queued, uploadFiles,
+        editUserMessage, editMessageId, changeDraft, clearGroup, resetGroup, deleteGroup, runQueuedNow, group, applyPayload, loadOlder, refresh, error }
       if (loading) {`)
-  .replace("      inject: ['slots'", "      GroupChatPanel, mergeSnapshot, reduceEvent, nearBottom, readJournal, isBusy, inject: ['slots'")
+  .replace("      inject: ['slots'", "      GroupChatPanel, LogCard, TaskSummary, parseMentions, mergeSnapshot, reduceEvent, nearBottom, readJournal, isBusy, inject: ['slots'")
 
 function setup() {
   const storage = new Map()
@@ -32,7 +32,7 @@ function setup() {
     hooks[i] = deps
     effects.push(fn)
   }
-  const react = { useState, useEffect, useLayoutEffect: useEffect, useCallback: f => f, useMemo: f => f,
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }), useState, useEffect, useLayoutEffect: useEffect, useCallback: f => f, useMemo: f => f,
     useRef: value => useState(() => ({ current: value }))[0] }
   window.__ModuleLoader__ = { load: plugin => { api = plugin.factory(() => react) } }
   const groups = ['a', 'b'].map(id => ({ id, name: id, mode: 'all', members: [], messages: [] }))
@@ -48,10 +48,10 @@ function setup() {
     return { ok: payload.ok, json: () => payload }
   }
   runInNewContext(source, { window, fetch, crypto, console, setTimeout, clearTimeout })
-  const render = () => {
+  const render = (component = api.GroupChatPanel, props = {}) => {
     cursor = 0
     effects = []
-    const panel = api.GroupChatPanel({ t: key => key })
+    const panel = component({ t: key => key, ...props })
     for (const effect of effects) effect()
     return panel
   }
@@ -203,4 +203,106 @@ test('failed local write does not remove draft or issue a network request', asyn
   app.render().send(); await app.flush()
   assert.equal(app.render().draft, 'keep me')
   assert.equal(app.sends().length, 0)
+})
+
+test('invalid mentions never fall back to all, including a prefix or mixed valid and missing names', async () => {
+  const app = setup()
+  app.groups[0].members = [{ id: 'a', name: '小析' }, { id: 'b', name: '机器人 4' }]
+  await app.flush()
+  for (const text of ['@旧成员 检查', '@小析二号 运行', '@小析 @不存在 检查']) {
+    app.render().setDraft(text); app.render().send()
+    const panel = await app.flush()
+    assert.match(panel.error, /未识别/)
+    assert.equal(panel.draft, text)
+  }
+  assert.equal(app.sends().length, 0)
+  app.render().setDraft('请@小析，@机器人 4 处理 @小析。'); app.render().send(); await app.flush()
+  assert.deepEqual(app.sends()[0].mentions, ['a', 'b'])
+})
+
+test('code samples, email addresses and path references are not mentions', () => {
+  const app = setup()
+  const refs = ['user@example.org', '`@unknown`', '```js\n@unknown\n```', '@src/main.js', '@D:\\docs\\a', '@"folder with spaces"', '@foo.md']
+  const parsed = app.parseMentions(refs.join(' ') + ' @小析', [{ id: 'b', name: '小析' }])
+  assert.deepEqual([...parsed.mentions], ['b'])
+  assert.equal(parsed.invalid.length, 0)
+})
+
+test('editing freezes the last durable message, forwards reset choice and rejects a changed tail', async () => {
+  const app = setup()
+  const original = { role: 'user', text: 'original', id: '1' }
+  app.groups[0].messages.push(original, { role: 'bot', id: '2' }, { id: 'live', streaming: true }, { id: 'temp', temporary: true })
+  const panel = await app.flush()
+  panel.editUserMessage(original)
+  assert.equal(app.readJournal('a').draft.editTailId, '2')
+  app.groups[0].messages.push({ role: 'user', id: '3' })
+  await panel.refresh(); await app.flush(); app.render().send()
+  assert.match(app.render().error, /已变化/)
+  assert.equal(app.sends().length, 0)
+  app.render().editUserMessage(original)
+  app.render().changeDraft(current => ({ ...current, resetSessions: true }))
+  app.render().send(); await app.flush()
+  assert.equal(app.sends()[0].editTailId, '3')
+  assert.equal(app.sends()[0].resetSessions, true)
+})
+
+test('clearing and resetting are distinct; local cleanup only follows acknowledged deletion', async () => {
+  const app = setup()
+  const panel = await app.flush()
+  await panel.clearGroup(false); await panel.clearGroup(true); await panel.resetGroup()
+  assert.deepEqual(app.calls.slice(-3).map(call => [call.action, call.resetSessions]), [['clear', false], ['clear', true], ['reset-sessions', undefined]])
+  panel.setDraft('draft')
+  app.config.send = () => ({ ok: false, error: 'busy' })
+  await panel.deleteGroup()
+  assert.equal(app.readJournal('a').draft.text, 'draft')
+  app.config.send = () => ({ ok: true })
+  await panel.deleteGroup()
+  assert.equal(app.storage.has('group-chat-room:a'), false)
+  panel.setDraft('late')
+  assert.equal(app.storage.has('group-chat-room:a'), false)
+})
+
+test('task summary separates silent, tool-only and interrupted results and includes duration', () => {
+  const app = setup()
+  const items = ['silent', 'tools-only', 'interrupted'].map(status => ({ status, name: 'bot', round: 1 }))
+  const output = JSON.stringify(app.TaskSummary({ summary: { startedAt: 1000, endedAt: 63000, items } }))
+  for (const label of ['1分2秒', '已结束，未回复', '仅执行工具', '手动重新发送']) assert.ok(output.includes(label))
+})
+
+test('truncated logs show a warning and retrieve the complete snapshot only on demand', async () => {
+  const app = setup()
+  app.config.send = () => ({ ok: true, text: 'first and last' })
+  const props = { groupId: 'a', message: { id: 'log', status: 'done', text: 'last', logTruncated: true, fullLogAvailable: true } }
+  const card = app.render(app.LogCard, props)
+  assert.match(JSON.stringify(card), /较早内容已省略/)
+  assert.equal(app.calls.length, 0)
+  const button = card.children[1].children.find(node => node.type === 'button')
+  await button.props.onClick()
+  assert.deepEqual(app.calls[0], { action: 'full-log', groupId: 'a', messageId: 'log' })
+  assert.match(JSON.stringify(app.render(app.LogCard, props)), /first and last/)
+})
+
+test('dotted names resolve exactly; ambiguous slash names and dotted prefixes cannot broadcast', () => {
+  const { parseMentions } = setup()
+  const members = ['小析', '小深', 'GPT4', 'GPT4.1'].map(name => ({ id: name, name }))
+  assert.deepEqual([...parseMentions('@GPT4.1 请处理', members).mentions], ['GPT4.1'])
+  for (const text of ['@小析/小深', '@GPT4.12', '@GPT4.1a', '@GPT4.1/小析']) {
+    assert.ok(parseMentions(text, members).invalid.length, text)
+  }
+})
+
+test('full panel renders task summary, never a direct retry for silent or tools-only', async () => {
+  const app = setup()
+  const room = app.groups[0]
+  room.members = [{ id: 'a', name: 'Agent', isAgent: true }]
+  room.agentTurns = ['silent', 'tools-only'].map((status, index) => ({ id: String(index), round: index + 1, memberId: 'a', status }))
+  room.taskSummary = { items: room.agentTurns }
+  await app.flush()
+  const tree = app.render(app.GroupChatPanel, { full: true })
+  const json = JSON.stringify(tree)
+  assert.ok(json.includes('已结束，未回复') && json.includes('仅执行工具，未回复'))
+  assert.ok(!json.includes('单独重试'))
+  const hasSummary = node => Array.isArray(node) ? node.some(hasSummary)
+    : Boolean(node && typeof node === 'object' && (node.type === app.TaskSummary || hasSummary(node.children)))
+  assert.ok(hasSummary(tree))
 })

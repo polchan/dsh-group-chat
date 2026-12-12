@@ -14,6 +14,7 @@ export function pageOf(group, limits) {
 export function deliveryKey(request) {
   return createHash('sha256').update(JSON.stringify([
     request.text, request.mentions ?? [], request.editMessageId ?? '',
+    ...(request.editTailId ? [request.editTailId, request.resetSessions === true] : []),
     (request.attachments ?? []).map(item => [item.id, item.path, item.name]),
   ])).digest('hex')
 }
@@ -32,6 +33,12 @@ export function commitMessage(group, request, turns, commit) {
   const message = { id: randomUUID(), role: 'user', name: '我', emoji: '🙂', text, at,
     ...(requestId ? { requestId, digest } : {}), ...(attachments.length ? { attachments } : {}) }
   const previous = { messages: group.messages, agentTurns: group.agentTurns, updatedAt: group.updatedAt, receipts: group.receipts }
+  for (const key of ['members', 'botRun', 'taskStartedAt']) {
+    if (Object.hasOwn(group, key)) previous[key] = group[key]
+  }
+  group.taskStartedAt = at
+  group.botRun = request.botRun
+  if (request.resetSessions) group.members = group.members.map(member => ({ ...member, sessionId: '' }))
   group.messages = group.messages.slice(0, editIndex)
   group.messages.push(message)
   group.agentTurns = turns
@@ -40,6 +47,8 @@ export function commitMessage(group, request, turns, commit) {
   try {
     commit(editIndex !== undefined)
   } catch (error) {
+    delete group.taskStartedAt
+    delete group.botRun
     Object.assign(group, previous)
     throw error
   }

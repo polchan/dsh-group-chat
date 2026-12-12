@@ -1,5 +1,5 @@
 /**
- * Host half of the Group chat bundle (v0.18.1).
+ * Host half of the Group chat bundle (v0.18.2).
  *
  * Keeps bot rooms, their members and their shared transcript in a JSON file
  * under the DSH home, and answers the browser half over one small JSON API plus
@@ -8,7 +8,9 @@
  * and @-driven follow-up turns between bots.
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { appendLog, readLog } from './agent-log.js'
 import { openArchive, decodeArchive } from './archive.js'
+import { startBotRun, enqueueBot, finishBotItem, recoverBotRun, taskSummary } from './bot-runs.js'
 import { commitMessage, deliveryKey, receiptFor, revisionClock, pageOf } from './delivery.js'
 import { execFile } from 'node:child_process'
 import {
@@ -20,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const PLUGIN_VERSION = '0.18.1'
+const PLUGIN_VERSION = '0.18.2'
 const UPDATE_REPO = 'polchan/dsh-group-chat'
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
@@ -646,8 +648,10 @@ function normalizeMessage(raw, memberById) {
     ...Array.isArray(raw.attachments) && raw.attachments.length > 0
       ? { attachments: raw.attachments.map(normalizeAttachment).filter(item => item !== undefined).slice(0, 10) }
       : {},
-    ...agentLog ? { agentLog: true } : {},
-    ...['running', 'done', 'error', 'limited', 'stopped'].includes(raw.status) ? { status: raw.status } : {},
+    ...agentLog ? { agentLog: true,
+      logTruncated: raw.logTruncated === true || (raw.logTruncated == null && body.length >= 12000),
+      fullLogAvailable: raw.fullLogAvailable === true } : {},
+    ...['running', 'done', 'error', 'limited', 'stopped', 'silent', 'tools-only'].includes(raw.status) ? { status: raw.status } : {},
     ...raw.error === true ? { error: true } : {},
     ...typeof raw.errorDetail === 'string' && raw.errorDetail.length > 0 ? { errorDetail: text(raw.errorDetail, 1000) } : {},
   }
@@ -679,9 +683,11 @@ function normalizeGroup(raw) {
   const now = new Date().toISOString()
   return {
     id: text(raw.id, 80) || randomUUID(),
+    taskStartedAt: text(raw.taskStartedAt, 40),
+    botRun: Array.isArray(raw.botRun?.items) ? { items: raw.botRun.items.filter(item => typeof item?.status === 'string') } : undefined,
     receipts: Array.isArray(raw.receipts) ? raw.receipts.filter(r => r && typeof r.requestId === 'string' && typeof r.digest === 'string').slice(-2048) : [],
     agentTurns: Array.isArray(raw.agentTurns) ? raw.agentTurns.filter(turn => turn && typeof turn.id === 'string'
-      && memberById.get(turn.memberId)?.isAgent && (unfinished(turn) || ['done', 'error', 'stopped', 'limited'].includes(turn.status))) : [],
+      && memberById.get(turn.memberId)?.isAgent && (unfinished(turn) || ['done', 'error', 'stopped', 'limited', 'silent', 'tools-only'].includes(turn.status))) : [],
     name,
     mode,
     workspace: text(raw.workspace, 1000),
@@ -773,6 +779,8 @@ export function cleanGroupInput(raw, previous) {
     maxBotTurns,
     members,
     messages: previous?.messages ?? [],
+    taskStartedAt: switched ? undefined : previous?.taskStartedAt,
+    botRun: switched ? undefined : previous?.botRun,
     receipts: previous?.receipts ?? [],
     agentTurns: switched ? [] : (previous?.agentTurns ?? []).filter(turn => members.some(member => member.isAgent && member.id === turn.memberId)),
     unread: previous?.unread === true,
@@ -845,6 +853,7 @@ function publicState(state, limits) {
         maxBotTurns: group.maxBotTurns,
         members: group.members,
         ...pageOf(group, limits),
+        taskSummary: taskSummary(group),
         agentTurns: (group.agentTurns ?? []).map(({ prompt, ...turn }) => turn),
         unread: group.unread === true,
         createdAt: group.createdAt,
@@ -869,18 +878,34 @@ function forkName(base, groups) {
   return `${base.slice(0, 50)} · 分叉 ${Date.now()}`
 }
 
-/** Resolve the members explicitly @mentioned in one message, longest names first. */
-function mentionedMembersIn(value, members) {
-  const found = []
-  let remaining = value
-  for (const member of [...members].sort((left, right) => right.name.length - left.name.length)) {
-    const token = `@${member.name}`
-    if (remaining.includes(token)) {
-      found.push(member)
-      remaining = remaining.split(token).join(' ')
-    }
+function parseMentions(text, members) {
+  const ordered = [...members].sort((left, right) => right.name.length - left.name.length)
+  const found = new Set(), invalid = []
+  const plain = text.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``[^\n]*?``|`[^`\n]*`/g, ' ')
+  const boundary = /[\s@，。！？；：、（）【】《》“”‘’…,.!?;:()[\]{}<>"']/u
+  for (let at = plain.indexOf('@'); at !== -1; at = plain.indexOf('@', at + 1)) {
+    if (at && /[\w.+%/\\-]/.test(plain[at - 1])) continue
+    const start = at + 1
+    const token = plain.slice(start).match(/^[^\s@，。！？；：、（）【】《》“”‘’…,!;?()[\]{}<>]*/u)[0]
+    if (/^["']/.test(token)) continue
+    const match = ordered.find(({ name }) => {
+      if (!name || !plain.startsWith(name, start)) return false
+      const end = start + name.length
+      if (plain[end] === '.' && /[\p{L}\p{N}_]/u.test(plain[end + 1] ?? '')) return false
+      return end === plain.length || boundary.test(plain[end])
+    })
+    // Exact names (including GPT4.1) win. Ambiguous @member/path must not broadcast.
+    if (!match && (/[/\\]/.test(token) || /\.[a-z][\w-]*[.:]?$/i.test(token)) &&
+      !ordered.some(({ name }) => name && plain.startsWith(name, start) && /[./\\]/.test(plain[start + name.length] ?? ''))) continue
+    if (!match) invalid.push('@' + token.slice(0, 50))
+    else { found.add(match.id); at += match.name.length }
   }
-  return found
+  return { mentions: [...found], invalid }
+}
+
+function mentionedMembersIn(value, members) {
+  const { invalid, mentions } = parseMentions(value, members)
+  return invalid.length ? [] : mentions.map(id => members.find(member => member.id === id))
 }
 
 /** Build the speaker transcript handed to one bot, newest messages first in priority. */
@@ -1281,6 +1306,7 @@ async function runBot(ctx, group, bot, signal, fallbackRoot, emit) {
   let combined = ''
   let failure = ''
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+    if (signal.aborted) break
     const turn = await streamModel(ctx, group, bot, messages, signal, delta => {
       emit({ type: 'delta', text: delta })
     }, fallbackRoot)
@@ -1304,6 +1330,7 @@ async function runBot(ctx, group, bot, signal, fallbackRoot, emit) {
       source: { kind: 'model', provider: bot.provider, model: bot.model },
     })
     for (const call of turn.calls) {
+      if (signal.aborted) break
       const result = await executeTool(group, fallbackRoot, call)
       const failureInfo = !result.isError ? {} : {
         ...typeof result.command === 'string' && result.command.length > 0 ? { command: result.command.slice(0, 2000) } : {},
@@ -1411,7 +1438,7 @@ export function restoreSchedule(group, pending) {
     const live = pending.get(member?.sessionId)
     if (live?.logId === turn.id) continue
     const log = group.messages.find(m => m.id === turn.id && m.agentLog)
-    turn.status = ['done', 'limited', 'stopped'].includes(log?.status) ? log.status : 'error'
+    turn.status = ['done', 'limited', 'stopped', 'silent', 'tools-only'].includes(log?.status) ? log.status : 'error'
     if (turn.status === 'error') turn.detail = log?.errorDetail || '重载时无法确认执行结果，请核对后手动重试。'
   }
 }
@@ -1487,6 +1514,7 @@ export function createScheduler({ ctx, pending, save, changed, finish }) {
       if (!current()) return
       clear(turn)
       turn.status = 'error'
+      turn.endedAt = new Date().toISOString()
       turn.detail = String(error?.message ?? error).slice(0, 1000)
       group.messages.push({ id: turn.id, role: 'bot', agentLog: true, memberId: turn.memberId,
         name: `${member?.name ?? 'Agent'} 执行过程`, emoji: '⚙️', status: 'error', errorDetail: turn.detail,
@@ -1503,7 +1531,7 @@ export function createScheduler({ ctx, pending, save, changed, finish }) {
       if (pending.has(sessionId) || ctx.agents.get(sessionId) !== agent || agent.status === 'running') throw new Error('会话已被占用或失效。')
       const log = { id: turn.id, role: 'bot', agentLog: true, memberId: member.id,
         name: `${member.name} 执行过程`, emoji: '⚙️', color: member.color, text: '', stream: '',
-        status: 'running', at: new Date().toISOString() }
+        status: 'running', logTruncated: false, at: new Date().toISOString() }
       group.messages.push(log)
       turn.status = 'running'
       turn.sessionId = sessionId
@@ -1532,6 +1560,7 @@ export function createScheduler({ ctx, pending, save, changed, finish }) {
         const member = group.members.find(item => item.id === turn.memberId)
         if (member) turn.prompt ??= buildAgentPrompt(group, member)
         turn.status = 'stopped'
+        turn.endedAt = new Date().toISOString()
       }
     }
     changed(group)
@@ -1548,6 +1577,8 @@ export function createScheduler({ ctx, pending, save, changed, finish }) {
  */
 export function apply(ctx) {
   const archive = openArchive(stateFile(), normalizeGroup)
+  const logsDir = join(dirname(stateFile()), 'agent-logs')
+  const addLine = (group, message, line) => appendLog(logsDir, group.id, message, line, warning => ctx.logger.warn(warning))
   const state = archive.state
   const revision = revisionClock()
   let writeWarning = ''
@@ -1596,7 +1627,7 @@ export function apply(ctx) {
     persistTimer = setTimeout(() => {
       persistTimer = undefined
       if (persistDirty) writeState()
-    }, 250)
+    }, 750)
   }
   let closed = false
   function commit(forceBackup = false) {
@@ -1651,8 +1682,13 @@ export function apply(ctx) {
     sessionId => ctx.get('agents')?.get?.(sessionId),
     session => ctx.agents.turnBoundaryOf(session),
   )
-  for (const group of state.groups) restoreSchedule(group, agentPending)
-  if (restoredAgentLogs.changed || state.groups.some(group => group.agentTurns?.length)) {
+  let repaired = restoredAgentLogs.changed
+  for (const group of state.groups) {
+    const before = JSON.stringify(group.agentTurns)
+    restoreSchedule(group, agentPending)
+    if (recoverBotRun(group) || before !== JSON.stringify(group.agentTurns)) repaired = true
+  }
+  if (repaired) {
     if (!writeState()) ctx.logger.error('group-chat: could not persist repaired Agent logs')
   }
   if (restoredAgentLogs.restored > 0) {
@@ -2023,7 +2059,7 @@ export function apply(ctx) {
     const owner = agentOwner(sessionId)
     const message = owner?.group.messages.find(candidate => candidate.id === pending.logId)
     if (owner === undefined || message === undefined) return
-    message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${line}`.slice(-12_000)
+    addLine(owner.group, message, line)
     owner.group.updatedAt = new Date().toISOString()
     persist()
     broadcast({ type: 'agent-log', groupId: owner.group.id, message })
@@ -2048,7 +2084,7 @@ export function apply(ctx) {
     const log = owner.group.messages.find(candidate => candidate.id === pending.logId)
     if (log !== undefined) {
       log.stream = ''
-      log.text = `${log.text}${log.text.length > 0 ? '\n' : ''}💬 ${replyText.slice(0, 800)}`.slice(-12_000)
+      addLine(owner.group, log, `💬 ${replyText.slice(0, 800)}`)
       broadcast({ type: 'agent-log', groupId: owner.group.id, message: log })
     }
     const message = {
@@ -2064,6 +2100,8 @@ export function apply(ctx) {
       at: new Date().toISOString(),
       ...pending.tools.length === 0 ? {} : { tools: pending.tools },
     }
+    const turn = owner.group.agentTurns.find(item => item.id === pending.logId)
+    if (turn) turn.replyId = id
     owner.group.messages.push(message)
     owner.group.updatedAt = new Date().toISOString()
     persist()
@@ -2082,8 +2120,8 @@ export function apply(ctx) {
         message.status = note
         message.stream = ''
         if (detail.length > 0) message.errorDetail = detail.slice(0, 1000)
-        const label = { error: '⚠ 执行中断或失败', stopped: '已停止', limited: '⚠ 输出达到上限，请核对结果', done: '✓ 执行完成' }
-        message.text = `${message.text}${message.text.length > 0 ? '\n' : ''}${label[note]}`.slice(-12_000)
+        const label = { error: '⚠ 执行中断或失败', stopped: '已停止', limited: '⚠ 输出达到上限，请核对结果', silent: '⚠ 已结束，未收到正式回复', 'tools-only': '⚠ 仅执行工具，未收到正式回复', done: '✓ 执行完成' }
+        addLine(owner.group, message, label[note])
         owner.group.updatedAt = new Date().toISOString()
         persist()
         broadcast({ type: 'agent-log', groupId: owner.group.id, message })
@@ -2091,9 +2129,10 @@ export function apply(ctx) {
       const turn = owner.group.agentTurns?.find(item => item.id === pending.logId)
       if (turn && activeTurn(turn)) {
         turn.status = note
+        turn.endedAt = new Date().toISOString()
         delete turn.stopRequestedAt
         delete turn.detail
-        if (note === 'done') delete turn.prompt
+        if (['done', 'silent', 'tools-only'].includes(note)) delete turn.prompt
         if (detail) turn.detail = detail.slice(0, 1000)
       }
       scheduleChanged(owner.group)
@@ -2120,15 +2159,10 @@ export function apply(ctx) {
     const abort = () => controller.abort()
     signal.addEventListener('abort', abort, { once: true })
     running.set(group.id, controller)
-    const fallbackRoot = defaultRoot()
     try {
-      const maxRounds = Math.max(1, ...responders.map(bot => bot.replyRounds ?? 1))
-      const queue = []
-      for (let round = 0; round < maxRounds; round += 1) {
-        for (const bot of responders) {
-          if ((bot.replyRounds ?? 1) > round) queue.push({ bot, round })
-        }
-      }
+      const fallbackRoot = defaultRoot()
+      const run = group.botRun
+      const queue = run.items.map(item => ({ item, bot: responders.find(bot => bot.id === item.memberId) }))
       const configuredTurns = queue.length
       const cap = group.botMentions
         ? Math.max(group.maxBotTurns, configuredTurns) + 4
@@ -2143,8 +2177,13 @@ export function apply(ctx) {
           dropped = queue.length > 0
           break
         }
-        const { bot } = queue.shift()
+        const { bot, item } = queue.shift()
         const messageId = randomUUID()
+        item.messageId = messageId
+        item.status = 'running'
+        item.startedAt = group.updatedAt = new Date().toISOString()
+        commit() // Record this claim before any model or tool can run.
+        broadcast({ type: 'schedule', groupId: group.id })
         broadcast({
           type: 'turn-start',
           groupId: group.id,
@@ -2159,7 +2198,7 @@ export function apply(ctx) {
         let result
         try {
           result = await runBot(ctx, group, bot, controller.signal, fallbackRoot, event => {
-            broadcast({ ...event, groupId: group.id, messageId })
+            if (!closed && !controller.signal.aborted) broadcast({ ...event, groupId: group.id, messageId })
           })
         } catch (error) {
           result = {
@@ -2168,11 +2207,22 @@ export function apply(ctx) {
             tools: [],
           }
         }
-        if (controller.signal.aborted && result.text.length === 0 && result.error === undefined) {
-          result = { ...result, error: '已停止' }
-        }
+        if (closed) return // The next Host owns recovery; do not append late replies.
+        if (controller.signal.aborted) result = { ...result, error: '已停止' }
         const stored = appendReply(group, bot, result, messageId)
-        persist()
+        finishBotItem(item, controller.signal.aborted ? 'stopped' : stored.error ? 'error' : 'done', stored.errorDetail, stored.at)
+        botTurns += 1
+        if (group.botMentions && !stored.error) {
+          for (const member of mentionedMembersIn(result.text, group.members)) {
+            if (member.isAgent || member.id === bot.id || queue.some(next => next.bot.id === member.id)) continue
+            if (botTurns + queue.length >= cap) {
+              dropped = true
+              break
+            }
+            queue.push({ bot: member, item: enqueueBot(run, member) })
+          }
+        }
+        commit() // Reply, outcome and any newly queued mentions form one checkpoint.
         broadcast({
           type: 'turn-end',
           groupId: group.id,
@@ -2182,21 +2232,6 @@ export function apply(ctx) {
           errorDetail: stored.errorDetail ?? '',
           tools: stored.tools ?? [],
         })
-        botTurns += 1
-        if (!group.botMentions || controller.signal.aborted) continue
-        if (botTurns >= cap) {
-          dropped = queue.length > 0
-          break
-        }
-        for (const member of mentionedMembersIn(result.text, group.members)) {
-          // Bot-generated mentions must never grant a new Agent tool execution.
-          if (member.isAgent || member.id === bot.id) continue
-          if (botTurns + queue.length >= cap) {
-            dropped = true
-            break
-          }
-          if (!queue.some(item => item.bot.id === member.id)) queue.push({ bot: member, round: 1 })
-        }
       }
       if (dropped) {
         broadcast({
@@ -2205,13 +2240,24 @@ export function apply(ctx) {
           text: `已达到连续讨论上限（${cap} 条），后续 @ 不再自动接话。`,
         })
       }
+    } catch (error) {
+      if (closed) return
+      recoverBotRun(group, '回复异常')
+      throw error
     } finally {
       signal.removeEventListener('abort', abort)
       running.delete(group.id)
       if (!closed) {
+        if (controller.signal.aborted) {
+          const at = new Date().toISOString()
+          for (const item of group.botRun?.items ?? []) {
+            if (item.status === 'waiting') finishBotItem(item, 'stopped', '已取消排队。', at)
+          }
+          group.updatedAt = at
+          if (!writeState()) persist()
+        }
         broadcast({ type: 'schedule', groupId: group.id })
         scheduleGroupUnread(group.id, !controller.signal.aborted)
-        persist()
       }
     }
   }
@@ -2259,9 +2305,16 @@ export function apply(ctx) {
         clientReady,
       }
     }
+    if (action === 'full-log') {
+      const group = requireGroup(text(payload.groupId, 80))
+      const message = group.messages.find(m => m.agentLog && m.id === payload.messageId)
+      if (!message) throw new ApiError(404, '执行日志不存在。')
+      try { return { ok: true, text: readLog(logsDir, group.id, message) } }
+      catch { throw new ApiError(404, '详细日志不可用，请核对原始 DSH 会话。') }
+    }
     if (action === 'export') {
       if (archive.readOnly) throw new ApiError(503, archive.warning)
-      return { ok: true, archive: { version: 1, groups: state.groups.map(({ receipts, agentTurns, ...group }) => ({
+      return { ok: true, archive: { version: 1, groups: state.groups.map(({ receipts, agentTurns, botRun, taskStartedAt, ...group }) => ({
         ...group, members: group.members.map(member => ({ ...member, sessionId: '' })),
       })) } }
     }
@@ -2285,12 +2338,15 @@ export function apply(ctx) {
         group.name = forkName(group.name, state.groups)
         group.agentTurns = []
         group.receipts = []
+        delete group.taskStartedAt
+        delete group.botRun
         group.autoApprove = false
         group.allowShell = false
         for (const member of group.members) member.sessionId = ''
         for (const message of group.messages) {
           delete message.requestId
           delete message.digest
+          delete message.fullLogAvailable
           if (message.agentLog && message.status === 'running') {
             message.status = 'error'
             message.errorDetail = '导入的历史记录，不会重新执行。'
@@ -2471,7 +2527,7 @@ export function apply(ctx) {
         return { ...member, id, sessionId: '' }
       })
       const messages = source.messages.slice(0, index + 1).map(message => {
-        const { memberId, requestId, digest, ...rest } = message
+        const { memberId, requestId, digest, fullLogAvailable, ...rest } = message
         return {
           ...rest,
           id: randomUUID(),
@@ -2509,13 +2565,18 @@ export function apply(ctx) {
       broadcast({ type: 'schedule', groupId: group.id })
       return { ok: true, state: snapshotState(), models: knownCatalog() }
     }
-    if (action === 'clear') {
+    if (action === 'clear' || action === 'reset-sessions') {
       const group = requireGroup(text(payload.groupId, 80))
       if (running.has(group.id)) throw new ApiError(409, '这个群正在生成回复，暂时不能清空。')
       requireNoAgentTurn(group)
       const previous = { ...group }
       group.agentTurns = []
-      group.messages = []
+      group.botRun = undefined
+      group.taskStartedAt = undefined
+      if (action === 'clear') group.messages = []
+      if (action === 'reset-sessions' || payload.resetSessions === true) {
+        group.members = group.members.map(member => ({ ...member, sessionId: '' }))
+      }
       group.updatedAt = new Date().toISOString()
       try { commit(true) } catch (error) { Object.assign(group, previous); throw error }
       broadcast({ type: 'schedule', groupId: group.id })
@@ -2577,19 +2638,26 @@ export function apply(ctx) {
         error.code = 'GROUP_BUSY'
         throw error
       }
+      const parsed = parseMentions(messageText, group.members)
+      if (parsed.invalid.length || (parsed.mentions.length && (parsed.mentions.length !== new Set(mentions).size ||
+          parsed.mentions.some(id => !mentions.includes(id))))) throw new ApiError(409, '点名无效或目标已变化，请重新选择成员。')
       const mentioned = group.members.filter(member => mentions.includes(member.id))
       if (mentioned.length !== new Set(mentions).size) throw new ApiError(409, '指定的成员已变更，请重新点名后发送。')
       if (!mentions.length && group.mode === 'mention') throw new ApiError(400, '请先 @ 指定成员。')
       const responders = mentioned.length ? mentioned : group.mode === 'all' ? group.members : [leadOf(group)]
       let editIndex
       if (payload.editMessageId != null) {
+        if (!payload.editTailId || payload.editTailId !== group.messages.at(-1)?.id) {
+          throw new ApiError(409, '编辑期间聊天记录已变更，请刷新并重新核对后编辑。')
+        }
         editIndex = group.messages.findIndex(m => m.id === payload.editMessageId && m.role === 'user')
         if (editIndex < 0) throw new ApiError(409, '原消息已变更，请刷新。')
       }
       const turns = planAgentTurns(responders)
-      commitMessage(group, { text: messageText, attachments, requestId, digest, editIndex }, turns, commit)
-      if (turns.length) scheduler.advance(group)
       const bots = responders.filter(member => !member.isAgent)
+      commitMessage(group, { text: messageText, attachments, requestId, digest, editIndex,
+        botRun: startBotRun(bots), resetSessions: editIndex !== undefined && payload.resetSessions === true }, turns, commit)
+      if (turns.length) scheduler.advance(group)
       if (!bots.length) return { ok: true, requestId, state: snapshotState(), models: knownCatalog() }
       // The request lifetime does not own either background queue.
       const controller = new AbortController()
@@ -2942,6 +3010,8 @@ export function apply(ctx) {
         if (!pending.tools.some(tool => tool.name === event.data.name)) {
           pending.tools.push({ name: event.data.name, ok: true, detail: '' })
         }
+        const turn = agentOwner(sessionId)?.group.agentTurns.find(item => item.id === pending.logId)
+        if (turn) turn.usedTools = true
         const args = text(event.data.arguments, 240)
         appendAgentLog(sessionId, `🔧 ${event.data.name}${args.length > 0 ? ` ${args}` : ''}`)
       }
@@ -2956,8 +3026,12 @@ export function apply(ctx) {
       if (pending.turn === undefined || event.data?.turn !== pending.turn) return
       const reason = event.data.reason
       const kind = reason?.kind
-      if (kind === 'completed' && pending.confirmed) finishAgentTurn(sessionId, 'done')
-      else if (kind === 'aborted') finishAgentTurn(sessionId, 'stopped', 'DSH 已确认取消。')
+      if (kind === 'completed' && pending.confirmed) {
+        const turn = agentOwner(sessionId)?.group.agentTurns.find(item => item.id === pending.logId)
+        if (turn?.replyId) finishAgentTurn(sessionId, 'done')
+        else finishAgentTurn(sessionId, turn?.usedTools || pending.tools.length ? 'tools-only' : 'silent',
+          '未收到正式回复。请先核对原会话和工具操作，可点名要求补充说明，不要直接重复原任务。')
+      } else if (kind === 'aborted') finishAgentTurn(sessionId, 'stopped', 'DSH 已确认取消。')
       else if (kind === 'max-tokens') finishAgentTurn(sessionId, 'limited', '输出达到上限，请核对结果后再重试。')
       else {
         const fallback = { blocked: '执行被阻止。', interrupted: '执行中断。', forked: '回合已分叉。', completed: '未确认本轮任务已被接收。' }

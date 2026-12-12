@@ -68,6 +68,11 @@ function fixture(t, roster = members) {
   }
   async function end(kind = 'completed', turn = sent.length) {
     const agent = agents.get(sent.at(-1).id)
+    if (turn === sent.length && kind === 'completed') {
+      listeners.get('session/event')(agent.session, { type: 'assistant/message', data: {
+        message: { content: [{ type: 'text', text: '已完成' }] },
+      } })
+    }
     if (turn === sent.length) agent.status = 'idle'
     listeners.get('session/event')(agent.session, { type: 'turn/end', data: { turn, reason: { kind } } })
     await tick()
@@ -277,4 +282,75 @@ test('limited results preserve their exact initial prompt privately for retry ac
   assert.notEqual(sent[3].message.source.rpcId, sent[0].message.source.rpcId)
   await end('unknown')
   assert.equal(disk().agentTurns[0].status, 'error')
+})
+
+test('unknown, mismatched and partial mentions never fall through to the default mode', async t => {
+  const { api, sent, disk } = fixture(t)
+  for (const [text, mentions] of [['@旧成员 请检查', []], ['@小析二号', ['b']], ['@小析 请检查', []], ['@小析 @未知', ['b']]]) {
+    assert.equal((await api('send', { text, mentions })).ok, false)
+  }
+  assert.equal(sent.length, 0)
+  assert.equal(disk().messages.length, 0)
+  assert.equal((await api('send', { text: '请@小析 查看 a@example.org 和 `@示例`', mentions: ['b'] })).ok, true)
+  await tick()
+  assert.deepEqual(sent.map(s => s.model), ['astra'])
+})
+
+test('completed without text distinguishes tool activity; no automatic retry across reload', async t => {
+  const { api, ctx, sent, listeners, disk, reload } = fixture(t)
+  for (const status of ['silent', 'tools-only']) {
+    await api('send', { mentions: ['b'] }); await tick()
+    const agent = ctx.agents.get(sent.at(-1).id)
+    if (status === 'tools-only') listeners.get('session/event')(agent.session, { type: 'tool/call', data: { name: 'read' } })
+    agent.status = 'idle'
+    listeners.get('session/event')(agent.session, { type: 'turn/end', data: { turn: sent.length, reason: {kind:'completed'} } })
+    reload(); await tick()
+    const group = (await api('state')).state.groups[0]
+    assert.equal(group.taskSummary.items[0].status, status)
+    assert.ok(group.taskSummary.endedAt)
+    assert.equal(group.messages.at(-1).status, status)
+    assert.equal((await api('retry-agent', {turnId:disk().agentTurns[0].id})).ok, false)
+  }
+  assert.equal(sent.length, 2)
+})
+
+test('long plugin log keeps early and latest records beyond 12k, including across reload', async t => {
+  const { api, ctx, sent, listeners, disk, reload, end } = fixture(t)
+  await api('send', { mentions: ['b'] }); await tick()
+  const agent = ctx.agents.get(sent[0].id)
+  const emit = i => listeners.get('session/event')(agent.session, { type:'tool/call', data:{name:'read',arguments:`record-${i} ${'a'.repeat(240)}`} })
+  for (let i=0; i<70; i++) emit(i)
+  reload(); await tick(); emit(71); await end()
+  const log = disk().messages.find(m=>m.agentLog)
+  assert.equal(log.text.length, 12000)
+  assert.ok(log.fullLogAvailable && log.logTruncated)
+  const result = await api('full-log', {messageId:log.id})
+  assert.ok(result.text.startsWith('🔧 read record-0 '))
+  assert.match(result.text, /record-71/)
+  assert.ok(result.text.endsWith(log.text))
+})
+
+test('history conflict blocks stale edits; reset options retain original DSH sessions', async t => {
+  const { api, end, disk, ctx } = fixture(t)
+  const send = async data => {
+    assert.equal((await api('send', { mentions: ['b'], ...data })).ok, true)
+    await tick(); await end()
+  }
+  await send({text:'A'})
+  const original = disk(), editMessageId = original.messages[0].id, editTailId = original.messages.at(-1).id
+  await send({text:'B'})
+  const before = disk()
+  assert.equal((await api('send',{editMessageId,editTailId,resetSessions:true})).ok,false)
+  assert.deepEqual(disk(),before)
+  await send({text:'C',editMessageId,editTailId:before.messages.at(-1).id,resetSessions:true})
+  assert.notEqual(disk().members[1].sessionId,original.members[1].sessionId)
+  assert.ok(ctx.agents.has(original.members[1].sessionId))
+  const count = disk().messages.length
+  assert.equal((await api('reset-sessions')).ok,true)
+  assert.equal(disk().messages.length,count)
+  assert.equal(disk().members[1].sessionId,'')
+  await send({text:'D'})
+  assert.equal((await api('clear',{resetSessions:true})).ok,true)
+  assert.equal(disk().messages.length,0)
+  assert.equal(disk().members[1].sessionId,'')
 })

@@ -54,11 +54,14 @@ export function openArchive(file, normalizeGroup) {
       throw error
     }
   }
+  // Validity belongs to a particular version of a backup, not just its name.
+  const validated = new Map()
   function keep(bytes, kind) {
     mkdirSync(dir, { recursive: true })
-    const stamp = kind === 'auto' ? Math.max(Date.now(), lastBackup + 1, Number(backups()[0]?.slice(5, 18) ?? 0) + 1) : Date.now()
-    const path = join(dir, `${kind}-${stamp}-${randomUUID()}.json`)
+    const timestamp = kind === 'auto' ? Math.max(Date.now(), lastBackup + 1, Number(backups()[0]?.slice(5, 18) ?? 0) + 1) : Date.now()
+    const path = join(dir, `${kind}-${timestamp}-${randomUUID()}.json`)
     atomic(path, bytes)
+    if (kind === 'auto') validated.set(path, stamp(path))
     return path
   }
   function load() {
@@ -74,7 +77,7 @@ export function openArchive(file, normalizeGroup) {
         // A backup may predate a completed or cancelled operation. Never auto-dispatch it.
         for (const group of candidate.groups) {
           for (const turn of group.agentTurns ?? []) {
-            if (['done', 'error', 'stopped', 'limited'].includes(turn.status)) continue
+            if (['done', 'error', 'stopped', 'limited', 'silent', 'tools-only'].includes(turn.status)) continue
             turn.status = 'stopped'
             turn.detail = '从备份恢复，未自动重放，请先核对原会话。'
           }
@@ -118,8 +121,17 @@ export function openArchive(file, normalizeGroup) {
       let valid = 0
       for (const name of backups()) {
         const path = join(dir, name)
-        try { decode(readFileSync(path)) } catch { continue }
-        if (++valid > 5) rmSync(path, { force: true })
+        try {
+          const version = stamp(path)
+          if (!version || validated.get(path) !== version) {
+            decode(readFileSync(path))
+            validated.set(path, version)
+          }
+        } catch { validated.delete(path); continue }
+        if (++valid > 5) {
+          rmSync(path, { force: true })
+          validated.delete(path)
+        }
       }
     }
     ensureWritable()

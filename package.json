@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-group-chat",
-  "version": "0.18.1",
+  "version": "0.18.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -34,6 +34,8 @@
   "files": [
     "index.js",
     "archive.js",
+    "bot-runs.js",
+    "agent-log.js",
     "delivery.js",
     "client.js",
     "cordis.patch.yml",

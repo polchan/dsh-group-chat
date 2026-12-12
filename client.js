@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
       agentError: 'Agent 启动失败',
       review: '请群友检查',
       agentLogs: 'Agent 执行记录',
-      failedLogs: '执行失败',
+      failedLogs: '需核对的任务',
       image: '图片',
       openLink: '打开链接',
       copyLink: '复制链接',
@@ -170,7 +170,7 @@ window.__ModuleLoader__.load({
       edit: '编辑',
       runNow: '立即执行',
       editMessage: '编辑这条消息',
-      editMessageConfirm: '确认发送编辑？服务器接收后将替换原消息并移除其后全部消息。',
+      editMessageConfirm: '确认发送编辑？服务器接收后将替换原消息并移除其后全部消息，不会撤销已执行的文件操作。',
       stopBeforeEdit: '请先停止当前回复再编辑消息。',
       updateTitle: '插件更新',
       currentVersion: '当前版本',
@@ -308,7 +308,7 @@ window.__ModuleLoader__.load({
       agentError: 'Agent failed to start',
       review: 'Ask the room to review',
       agentLogs: 'Agent execution log',
-      failedLogs: 'Failed runs',
+      failedLogs: 'Runs to review',
       image: 'Image',
       openLink: 'Open link',
       copyLink: 'Copy link',
@@ -319,7 +319,7 @@ window.__ModuleLoader__.load({
       edit: 'Edit',
       runNow: 'Run now',
       editMessage: 'Edit this message',
-      editMessageConfirm: 'Send this edit? Once accepted, it replaces the original message and removes all later messages.',
+      editMessageConfirm: 'Send this edit? Once accepted, it replaces the original message and removes all later messages. File changes will not be undone.',
       stopBeforeEdit: 'Stop the current reply before editing a message.',
       updateTitle: 'Plugin update',
       currentVersion: 'Current',
@@ -429,19 +429,30 @@ window.__ModuleLoader__.load({
       return model || '—'
     }
 
-    /** Resolve the members explicitly @mentioned in one message, longest names first. */
-    function mentionedMembers(text, members) {
-      const found = []
-      let remaining = text
+    /** Keep identical to the Host: fail closed on any unknown or partial name. */
+    function parseMentions(text, members) {
       const ordered = [...members].sort((left, right) => right.name.length - left.name.length)
-      for (const member of ordered) {
-        const token = `@${member.name}`
-        if (remaining.includes(token)) {
-          found.push(member)
-          remaining = remaining.split(token).join(' ')
-        }
+      const found = new Set(), invalid = []
+      const plain = text.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``[^\n]*?``|`[^`\n]*`/g, ' ')
+      const boundary = /[\s@，。！？；：、（）【】《》“”‘’…,.!?;:()[\]{}<>"']/u
+      for (let at = plain.indexOf('@'); at !== -1; at = plain.indexOf('@', at + 1)) {
+        if (at && /[\w.+%/\\-]/.test(plain[at - 1])) continue
+        const start = at + 1
+        const token = plain.slice(start).match(/^[^\s@，。！？；：、（）【】《》“”‘’…,!;?()[\]{}<>]*/u)[0]
+        if (/^["']/.test(token)) continue
+        const match = ordered.find(({ name }) => {
+          if (!name || !plain.startsWith(name, start)) return false
+          const end = start + name.length
+          if (plain[end] === '.' && /[\p{L}\p{N}_]/u.test(plain[end + 1] ?? '')) return false
+          return end === plain.length || boundary.test(plain[end])
+        })
+        // Exact names (including GPT4.1) win. Ambiguous @member/path must not broadcast.
+        if (!match && (/[/\\]/.test(token) || /\.[a-z][\w-]*[.:]?$/i.test(token)) &&
+          !ordered.some(({ name }) => name && plain.startsWith(name, start) && /[./\\]/.test(plain[start + name.length] ?? ''))) continue
+        if (!match) invalid.push('@' + token.slice(0, 50))
+        else { found.add(match.id); at += match.name.length }
       }
-      return found
+      return { mentions: [...found], invalid }
     }
 
     /** Replace the trailing @query with a mention. */
@@ -502,11 +513,13 @@ window.__ModuleLoader__.load({
       waiting: '等待中', preparing: '准备中', running: '执行中', done: '完成', completed: '完成',
       stopping: '正在确认停止', 'stop-failed': '停止失败，仍在执行', stopped: '已停止',
       error: '失败', unknown: '结果待确认', limited: '达到输出上限', truncated: '输出被截断',
+      silent: '已结束，未回复', 'tools-only': '仅执行工具，未回复',
       interrupted: '执行中断', aborted: '已取消', blocked: '执行受阻',
     }
     const isBusy = room => room?.running || room?.agentPending?.length > 0 || room?.agentTurns?.some(turn =>
       ['waiting', 'preparing', 'running', 'stopping', 'stop-failed'].includes(turn.status))
-    const failedLog = status => ['unknown', 'truncated', 'limited', 'error', 'blocked', 'interrupted', 'stop-failed'].includes(status)
+    const failedLog = status => ['silent', 'tools-only', 'unknown', 'truncated', 'limited', 'error', 'blocked', 'interrupted', 'stop-failed'].includes(status)
+    const tailId = room => room.messages.findLast(message => !message.streaming && !message.temporary)?.id
     const nearBottom = node => node.scrollHeight - node.scrollTop - node.clientHeight < 48
 
     // Store a room's draft and outbox in one write. Never dequeue on dispatch.
@@ -856,7 +869,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Editor for creating or updating one room. */
-    function GroupEditor({ t, initial, models, defaultRoot = '', pickDirectory, testRoute, busy = false, serverError = '', onCancel, onSave, onDelete, onClear }) {
+    function GroupEditor({ t, initial, models, defaultRoot = '', pickDirectory, testRoute, busy = false, serverError = '', onCancel, onSave, onDelete, onClear, onReset }) {
       const [draft, setDraft] = useState(() => JSON.parse(JSON.stringify(initial)))
       const [error, setError] = useState('')
       const [saving, setSaving] = useState(false)
@@ -864,6 +877,7 @@ window.__ModuleLoader__.load({
       const [testingId, setTestingId] = useState('')
       const [testResults, setTestResults] = useState({})
       const editing = initial.id !== undefined
+      const [clearMode, setClearMode] = useState('messages')
       const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
       const close = () => {
         if (!dirty || window.confirm(t('discardConfirm'))) onCancel()
@@ -978,12 +992,21 @@ window.__ModuleLoader__.load({
             disabled: saving || busy,
             onClick: () => { if (window.confirm(t('deleteConfirm'))) void onDelete() },
           }, h(Glyph, { name: 'trash' }), t('delete')) : undefined,
+          editing ? h('select', { value: clearMode, 'aria-label': '清理范围', disabled: saving || busy,
+            onChange: event => setClearMode(event.target.value) },
+            h('option', { value: 'messages' }, '仅清空消息'),
+            h('option', { value: 'sessions' }, '仅重置 Agent 会话'),
+            h('option', { value: 'both' }, '清空消息并重置会话')) : undefined,
           editing ? h('button', {
-            type: 'button',
-            className: 'gc-btn gc-btn-ghost',
-            disabled: saving || busy,
-            onClick: () => { if (window.confirm(t('clearConfirm'))) void onClear() },
-          }, t('clear')) : h('span'),
+            type: 'button', className: 'gc-btn gc-btn-ghost', disabled: saving || busy,
+            onClick: () => {
+              const prompt = clearMode === 'sessions' ? '重置所有 Agent 会话？群聊历史仍保留并可能作为新任务输入。'
+                : clearMode === 'both' ? '清空本群全部消息并重置所有 Agent 会话？' : `${t('clearConfirm')} Agent 将继续使用原会话和上下文。`
+              if (!window.confirm(`${prompt}原 DSH 会话不会被删除，文件修改不会撤销。`)) return
+              if (clearMode === 'sessions') void onReset()
+              else void onClear(clearMode === 'both')
+            },
+          }, clearMode === 'sessions' ? '重置' : t('clear')) : h('span'),
           h('span', { className: 'gc-spacer' }),
           h('button', { type: 'button', className: 'gc-btn gc-btn-ghost', disabled: saving || busy, onClick: close }, t('cancel')),
           h('button', {
@@ -1178,9 +1201,21 @@ window.__ModuleLoader__.load({
     }
 
     /** Collapsible execution-log card with its own scroll area. */
-    function LogCard({ t, message, onReview, onCopy, onFork, copied, forking }) {
+    function LogCard({ t, groupId, message, onReview, onCopy, onFork, copied, forking }) {
       const [open, setOpen] = useState(message.status === 'running')
+      const [archive, setArchive] = useState({})
       const [manuallyToggled, setManuallyToggled] = useState(false)
+      const openFullLog = async () => {
+        if (!groupId || archive.loading) return
+        setArchive({ loading: true })
+        try {
+          const result = await api({ action: 'full-log', groupId, messageId: message.id })
+          if (typeof result.text !== 'string') throw new Error('日志内容无效')
+          setArchive({ text: result.text })
+          setOpen(true)
+          setManuallyToggled(true)
+        } catch (error) { setArchive({ error: error.message }) }
+      }
       const bodyRef = useRef(null)
       const followLog = useRef(true)
       useEffect(() => {
@@ -1221,18 +1256,26 @@ window.__ModuleLoader__.load({
           }, t('review')),
           h('span', { className: 'gc-log-toggle', 'aria-hidden': true }, open ? '▾' : '▸'),
         ),
-        open ? h('pre', { className: 'gc-log-body', ref: bodyRef, onScroll: event => { followLog.current = nearBottom(event.currentTarget) } },
+        message.logTruncated || message.fullLogAvailable ? h('div', { className: 'gc-log-diagnosis' },
+          h('span', {}, archive.text !== undefined ? '完整日志快照 · 不随新内容更新' : message.logTruncated ? '当前仅显示最近日志，较早内容已省略。' : '可读取完整日志。'),
+          message.fullLogAvailable && groupId ? h('button', { type: 'button', className: 'gc-link', disabled: archive.loading,
+            onClick: archive.text === undefined ? openFullLog : () => { setArchive({}); followLog.current = true } },
+            archive.loading ? '正在读取…' : archive.text !== undefined ? '返回最近日志' : '查看完整日志')
+            : h('span', {}, '完整日志不可用，请核对原 DSH 会话。'),
+          archive.error ? h('span', { role: 'alert' }, `日志读取失败：${archive.error}`) : undefined) : undefined,
+        open && archive.text !== undefined ? h('pre', { className: 'gc-log-body', key: 'full' }, archive.text)
+          : open ? h('pre', { className: 'gc-log-body', ref: bodyRef, onScroll: event => { followLog.current = nearBottom(event.currentTarget) } },
           (message.text ?? '').length > 0 ? `${message.text}\n` : '',
           (message.stream ?? '').length > 0
             ? h(React.Fragment, {}, message.stream, h('span', { className: 'gc-caret', 'aria-hidden': true }))
-            : (message.text ?? '').length > 0 ? undefined : t('agentRunning'),
+            : (message.text ?? '').length > 0 ? undefined : phaseLabel[message.status] ?? '暂无日志',
         ) : undefined,
         message.errorDetail ? h('div', { className: 'gc-log-diagnosis' },
           h('strong', {}, classifyFailure(message.errorDetail).title),
           h('span', {}, classifyFailure(message.errorDetail).hint),
           h('small', {}, message.errorDetail.slice(0, 500)),
         ) : undefined,
-        h(MessageActions, { t, message, copied, forking, onCopy, onFork }),
+        !onCopy || !onFork ? undefined : h(MessageActions, { t, message: archive.text === undefined ? message : { ...message, text: archive.text, stream: '' }, copied, forking, onCopy, onFork }),
       )
     }
 
@@ -1265,7 +1308,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One compact line that expands all failed runs from the latest round. */
-    function FailedLogsSummary({ t, logs, onReview, onCopy, onFork, copiedId, forkingId }) {
+    function FailedLogsSummary({ t, groupId, logs, onReview, onCopy, onFork, copiedId, forkingId }) {
       const [open, setOpen] = useState(false)
       if (logs.length === 0) return undefined
       return h('section', { className: 'gc-failed-summary' },
@@ -1282,7 +1325,7 @@ window.__ModuleLoader__.load({
           logs.map(log => h(LogCard, {
             key: log.id,
             t,
-            message: log,
+            message: log, groupId,
             onReview,
             onCopy,
             onFork,
@@ -1367,12 +1410,12 @@ window.__ModuleLoader__.load({
     }
 
     /** A one-line entry point for completed Agent execution logs. */
-    function LogSummary({ t, logs, onOpen }) {
+    function LogSummary({ t, logs, groupId, onOpen }) {
       const running = logs.filter(log => log.status === 'running')
       if (running.length > 0) return h('div', { className: 'gc-log-stack' }, running.map(log => h(LogCard, {
         key: log.id,
         t,
-        message: log,
+        message: log, groupId,
       })))
       return h('button', {
         type: 'button',
@@ -1387,7 +1430,7 @@ window.__ModuleLoader__.load({
       if (message.agentLog === true || message.role === 'log') {
         return h(LogSummary, {
           t,
-          logs: [message],
+          logs: [message], groupId,
           onOpen: () => { if (typeof onOpenLogs === 'function') onOpenLogs([message]) },
         })
       }
@@ -1486,13 +1529,30 @@ window.__ModuleLoader__.load({
           agentLogs.length === 0 ? undefined : h('div', { className: 'gc-msg-log' },
             h(LogSummary, {
               t,
-              logs: agentLogs,
+              logs: agentLogs, groupId,
               onOpen: () => { if (typeof onOpenLogs === 'function') onOpenLogs(agentLogs) },
             }),
           ),
           h(MessageActions, { t, message, copied, forking, onCopy, onFork, onEdit: mine ? onEdit : undefined }),
         ),
       )
+    }
+
+    function TaskSummary({ summary }) {
+      if (!summary?.items?.length) return null
+      const { startedAt, endedAt, items } = summary
+      const elapsed = new Date(endedAt).getTime() - new Date(startedAt).getTime()
+      const duration = endedAt && elapsed >= 0 ? ` · ${Math.floor(elapsed / 60000)}分${Math.floor(elapsed / 1000) % 60}秒` : ''
+      const interrupted = items.some(item => item.status === 'interrupted')
+      const unconfirmed = items.some(item => ['silent', 'tools-only'].includes(item.status))
+      return h('section', { className: 'gc-task-summary', 'aria-label': '本轮任务汇总' },
+        h('strong', {}, `本轮协作${endedAt ? '已结束' : '进行中'}${duration}`),
+        items.map(({ name, status, round, kind, detail }, index) => h('div', {
+          key: index, className: 'gc-task-item', 'data-warning': failedLog(status) ? 'yes' : undefined,
+        }, h('span', {}, `${name || kind || '成员'}${round ? ` · 第 ${round} 轮` : ''}`),
+        h('span', {}, phaseLabel[status] ?? '结果待确认'), detail ? h('small', {}, detail) : undefined)),
+        interrupted ? h('p', {}, '普通机器人执行中断，可能已有文件修改，请核对结果后手动重新发送。') : undefined,
+        unconfirmed ? h('p', {}, '存在未回复的回合，请先核对执行记录，不自动重试。') : undefined)
     }
 
     /** The whole panel: room list, transcript, composer and settings. */
@@ -1512,6 +1572,7 @@ window.__ModuleLoader__.load({
       const [newCount, setNewCount] = useState(0)
       const [transmitting, setTransmitting] = useState({})
       const flights = useRef(new Set())
+      const deletedRooms = useRef(new Set())
       const journalsRef = useRef({})
       const roomViews = useRef(new Map())
       const limits = useRef({})
@@ -1550,7 +1611,7 @@ window.__ModuleLoader__.load({
       const uploading = !!uploadCounts[selectedId]
       const journal = journals[selectedId]
       const composer = journal?.draft ?? emptyComposer()
-      const { text: draft, attachments, editMessageId } = composer
+      const { text: draft, attachments, editMessageId, editTailId, resetSessions = false } = composer
       const queued = journal?.queue ?? []
       const approvals = group?.approvals ?? []
       const isFailedLog = message => (message.agentLog === true || message.role === 'log')
@@ -1581,17 +1642,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-      const lastUser = group === undefined ? undefined : [...group.messages].reverse().find(message => message.role === 'user')
-      const lastUserAt = lastUser?.at ?? ''
-      const allFailedLogs = group === undefined
-        ? []
-        : group.messages.filter(isFailedLog)
-      const currentRoundFailedLogs = allFailedLogs.filter(message =>
-        lastUserAt.length > 0 && String(message.at) >= String(lastUserAt))
-      const failedLogs = currentRoundFailedLogs.length > 0
-        ? currentRoundFailedLogs
-        : allFailedLogs.slice(-1)
-      for (const log of failedLogs) failedLogIds.add(log.id)
+      const failedLogs = (group?.messages ?? []).filter(isFailedLog).reverse()
       const visibleMessages = group === undefined
         ? []
         : group.messages.filter(message => message.agentLog !== true && message.role !== 'log')
@@ -1635,7 +1686,7 @@ window.__ModuleLoader__.load({
         if (!payload?.state) return false
         const revision = payload.state.revision
         if (!Number.isFinite(revision)) {
-          setError('群聊后台版本不兼容，请升级到 0.18.1 并刷新页面。')
+          setError('群聊后台版本不兼容，请升级到 0.18.2 并刷新页面。')
           return false
         }
         if (revision <= (baseline.current?.state.revision ?? 0)) return false
@@ -1772,7 +1823,7 @@ window.__ModuleLoader__.load({
         view.tail = visibleMessages.at(-1)?.id
         setAway(true)
       }, [selectedId, group?.messages, group?.agentTurns, loading])
-      useEffect(() => { setNewCount(0) }, [selectedId])
+      useEffect(() => { setNewCount(0); setLogsModal(undefined); setFailedOpen(false) }, [selectedId])
       const loadOlder = async () => {
         const id = group.id
         const length = group.messages.filter(message => !message.streaming && !message.temporary).length
@@ -1797,6 +1848,7 @@ window.__ModuleLoader__.load({
         setJournals(journalsRef.current)
       }, [])
       const commit = useCallback((id, change, allowVolatileDraft = false) => {
+        if (deletedRooms.current.has(id)) return false
         let updated
         try {
           const current = journalsRef.current[id]
@@ -1849,7 +1901,7 @@ window.__ModuleLoader__.load({
         return changeDraft(() => next)
       }
 
-      const mentionMatch = /(?:^|[^\s@])@([^\s@]*)$/.exec(draft)
+      const mentionMatch = /(?:^|[^\w.+%/\\@-])@([^\s@`/\\]*)$/.exec(draft)
       const mentionQuery = mentionMatch === null ? undefined : mentionMatch[1]
       const mentionCandidates = useMemo(() => {
         if (mentionQuery === undefined || group === undefined) return []
@@ -1905,7 +1957,7 @@ window.__ModuleLoader__.load({
       const editUserMessage = message => {
         if (!group || message.role !== 'user' || readOnly) return
         if (sending || serverRunning || queued.length) { setError('请先等待本群发送队列和当前回合结束。'); return }
-        if (replaceDraft({ text: message.text ?? '', attachments: message.attachments ?? [], editMessageId: message.id })) inputRef.current?.focus()
+        if (replaceDraft({ text: message.text ?? '', attachments: message.attachments ?? [], editMessageId: message.id, editTailId: tailId(group), resetSessions: false })) inputRef.current?.focus()
       }
 
       /** Answer one Agent approval request from the group panel. */
@@ -1979,7 +2031,7 @@ window.__ModuleLoader__.load({
         queue: current.queue.map(item => item.requestId === requestId ? change(item) : item).filter(Boolean),
       }))
       const deliver = async item => {
-        const { groupId, requestId, text, mentions, attachments, editMessageId } = item
+        const { groupId, requestId, text, mentions, attachments, editMessageId, editTailId, resetSessions } = item
         if (flights.current.has(groupId)) return
         const claimed = commit(groupId, current => {
           if (current.queue[0]?.requestId !== requestId || current.queue[0].phase !== 'waiting') return
@@ -1989,7 +2041,7 @@ window.__ModuleLoader__.load({
         flights.current.add(groupId)
         setTransmitting(current => ({ ...current, [groupId]: requestId }))
         try {
-          const payload = await api({ action: 'send', scheduler: 1, requestId, groupId, text, mentions, attachments, editMessageId })
+          const payload = await api({ action: 'send', scheduler: 1, requestId, groupId, text, mentions, attachments, editMessageId, editTailId, resetSessions })
           applyPayload(payload)
           updateItem(groupId, requestId, () => undefined)
         } catch (failure) {
@@ -2060,13 +2112,16 @@ window.__ModuleLoader__.load({
         const text = draft.trim() || (attachments.length ? t('attachmentOnly') : '')
         if (!text) return
         if (attachments.length > 10) { setError('每条消息最多 10 个附件。'); return }
-        const mentions = mentionedMembers(text, group.members).map(member => member.id)
+        const { mentions, invalid } = parseMentions(text, group.members)
+        if (invalid.length) { setError(`未识别的点名：${invalid.slice(0, 3).join('、')}。请从成员列表选择，并在名称后加空格或标点。`); return }
         if (group.mode === 'mention' && !mentions.length) { setError(t('mentionRequired')); return }
         if (editMessageId) {
           if (serverRunning || queued.length || sending) { setError(t('stopBeforeEdit')); return }
-          if (!window.confirm(t('editMessageConfirm'))) return
+          if (!editTailId || tailId(group) !== editTailId) { setError('编辑期间群聊历史已变化，请核对后重新选择原消息。'); return }
+          if (!window.confirm(`${t('editMessageConfirm')} ${resetSessions ? '将重置所有 Agent 会话。' : 'Agent 仍可记得之前的任务。'}`)) return
         }
-        const entry = { requestId: crypto.randomUUID(), groupId: group.id, text, mentions, attachments, editMessageId, phase: 'waiting' }
+        const entry = { requestId: crypto.randomUUID(), groupId: group.id, text, mentions, attachments, editMessageId,
+          ...(editMessageId ? { editTailId, resetSessions } : {}), phase: 'waiting' }
         if (commit(group.id, current => {
           if (JSON.stringify(current.draft) !== JSON.stringify(composer)) {
             setError('本群草稿已变化，请核对后重新发送。')
@@ -2094,13 +2149,14 @@ window.__ModuleLoader__.load({
       const editQueued = item => {
         if (uploading || ((draft || attachments.length) && !window.confirm('替换当前草稿？'))) return
         if (item.phase !== 'waiting' && !window.confirm('此消息可能已经送达。编辑后发送将视为新请求，请先核对历史。')) return
-        commit(item.groupId, current => ({ draft: { text: item.text, attachments: item.attachments ?? [], editMessageId: item.editMessageId },
+        commit(item.groupId, current => ({ draft: { text: item.text, attachments: item.attachments ?? [], editMessageId: item.editMessageId,
+          editTailId: item.editTailId, resetSessions: item.resetSessions },
           queue: current.queue.filter(entry => entry.requestId !== item.requestId) }))
         inputRef.current?.focus()
       }
       const runQueuedNow = item => {
         if (item.editMessageId && serverRunning) { setError(t('stopBeforeEdit')); return }
-        if (item.editMessageId && !window.confirm(t('editMessageConfirm'))) return
+        if (item.editMessageId && !window.confirm(`${t('editMessageConfirm')} ${item.resetSessions ? '将重置所有 Agent 会话。' : 'Agent 仍可记得之前的任务。'}`)) return
         if (item.phase === 'waiting' && serverRunning && !window.confirm('停止本群当前任务并优先发送这条消息？')) return
         const updated = commit(item.groupId, current => ({ ...current,
           queue: current.queue.some(entry => entry.requestId === item.requestId)
@@ -2270,33 +2326,39 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const deleteGroup = async () => {
-        if (group === undefined) return
-        setBusyAction('delete')
+      const manageRoom = async (action, resetSessions) => {
+        const id = editor?.initial.id ?? group?.id
+        if (!id || readOnly || busyAction) return
+        if (flights.current.has(id) || uploadCounts[id]) { setEditorError('请等待本群上传或投递完成。'); return }
+        const room = journalsRef.current[id]
+        if (action === 'delete' && (room?.queue.length || room?.draft.text || room?.draft.attachments.length)
+          && !window.confirm('此群还有草稿、附件或未发消息，删除群聊也会删除本地发件箱。继续？')) return
+        if (action !== 'delete' && room?.queue.length) { setEditorError('请先核对并处理本群发件箱，避免旧任务在清理后自动发送。'); return }
+        setBusyAction(action)
         try {
-          const payload = await api({ action: 'delete', groupId: group.id })
+          const payload = await api({ action, groupId: id, resetSessions })
           applyPayload(payload)
-          setSelectedId(payload.state.groups[0]?.id)
+          if (action === 'delete') {
+            deletedRooms.current.add(id)
+            try { window.localStorage.removeItem(JOURNAL + id) }
+            catch (error) { setLocalWarning(`群已删除，但本地草稿清理失败：${error.message}`) }
+            const remaining = { ...journalsRef.current }
+            delete remaining[id]
+            journalsRef.current = remaining
+            setJournals(remaining)
+            roomViews.current.delete(id)
+            delete limits.current[id]
+          } else if (action === 'clear' && room?.draft.editMessageId) {
+            commit(id, current => ({ ...current, draft: { text: current.draft.text, attachments: current.draft.attachments } }))
+          }
           setEditor(undefined)
         } catch (failure) {
           setEditorError(failure instanceof Error ? failure.message : String(failure))
-        } finally {
-          setBusyAction('')
-        }
+        } finally { setBusyAction('') }
       }
-
-      const clearGroup = async () => {
-        if (group === undefined) return
-        setBusyAction('clear')
-        try {
-          const payload = await api({ action: 'clear', groupId: group.id })
-          applyPayload(payload)
-        } catch (failure) {
-          setEditorError(failure instanceof Error ? failure.message : String(failure))
-        } finally {
-          setBusyAction('')
-        }
-      }
+      const deleteGroup = () => manageRoom('delete')
+      const clearGroup = resetSessions => manageRoom('clear', resetSessions)
+      const resetGroup = () => manageRoom('reset-sessions')
 
       const selectMention = member => {
         setDraft(current => applyMention(current, member.name))
@@ -2509,7 +2571,7 @@ window.__ModuleLoader__.load({
                   liveOrphanLogs.map(log => h(LogCard, {
                     key: log.id,
                     t,
-                    message: log,
+                    message: log, groupId: group?.id,
                     onReview: reviewRun,
                     onCopy: copyMessage,
                     onFork: forkMessage,
@@ -2532,6 +2594,7 @@ window.__ModuleLoader__.load({
                         } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
                       } }, '单独重试') : undefined)
                   })) : undefined,
+                h(TaskSummary, { summary: group.taskSummary }),
                 serverRunning && !sending && activeAgentIds.length === 0 && !group.agentTurns?.some(turn => turn.status === 'preparing') ? h('div', { className: 'gc-typing' },
                   h('span', { className: 'gc-typing-dots' }, h('i'), h('i'), h('i')),
                   h('span', {}, `${t('sending')}…`),
@@ -2561,7 +2624,11 @@ window.__ModuleLoader__.load({
                 ) : undefined,
                 h('div', { className: 'gc-composer' },
                   editMessageId ? h('div', { className: 'gc-queue-row' },
-                    h('span', { className: 'gc-queue-text' }, '正在编辑历史消息 · 发送确认前不改变原记录'),
+                    h('span', { className: 'gc-queue-text' }, '编辑历史消息 · 不会撤销文件修改'),
+                    h('label', {}, h('input', { type: 'checkbox', checked: resetSessions, onChange: event => {
+                      const checked = event.target.checked
+                      changeDraft(previous => ({ ...previous, resetSessions: checked }))
+                    } }), '重置 Agent 会话'),
                     h('button', { type: 'button', className: 'gc-link', disabled: uploading, onClick: () => changeDraft(emptyComposer) }, '取消编辑')) : undefined,
                   queued.length ? h('div', { className: 'gc-queue' }, queued.map(item => {
                     const active = transmitting[group.id] === item.requestId
@@ -2707,7 +2774,7 @@ window.__ModuleLoader__.load({
         }, logsModal.map(log => h(LogCard, {
           key: log.id,
           t,
-          message: log,
+          message: log, groupId: group?.id,
           onReview: reviewRun,
           onCopy: copyMessage,
           onFork: forkMessage,
@@ -2722,7 +2789,7 @@ window.__ModuleLoader__.load({
           failedLogs.map(log => h(LogCard, {
             key: log.id,
             t,
-            message: log,
+            message: log, groupId: group?.id,
             onReview: reviewRun,
             onCopy: copyMessage,
             onFork: forkMessage,
@@ -2779,6 +2846,7 @@ window.__ModuleLoader__.load({
           onSave: saveEditor,
           onDelete: deleteGroup,
           onClear: clearGroup,
+          onReset: resetGroup,
         }),
       )
     }
@@ -2854,6 +2922,10 @@ window.__ModuleLoader__.load({
       .gc-failed-modal-body { max-height: 60vh; padding: 0; }
       .gc-mode-badge { padding: 2px 7px; border-radius: 999px; background: var(--dsw-alias-card-fill, #f2f3f5); color: var(--dsw-alias-label-secondary, #5b6068); font-size: 10px; font-weight: 600; }
       .gc-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--dsw-alias-label-tertiary, #b6bac0); }
+      .gc-task-summary { margin: 8px 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 10px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+      .gc-task-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; margin-top: 3px; }
+      .gc-task-item small { grid-column: 1 / -1; font-size: inherit; opacity: .85; }
+      .gc-task-item[data-warning=yes], .gc-task-summary p { color: var(--dsw-alias-label-danger, #be6414); margin: 5px 0 0; }
       .gc-archive { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; padding: 8px 0; }
       .gc-history { align-self: center; flex: none; padding: 6px; }
       .gc-transcript > * { flex-shrink: 0; }
@@ -2986,7 +3058,7 @@ window.__ModuleLoader__.load({
       .gc-modal-title { margin: 0; font-size: 15px; font-weight: 650; }
       .gc-modal-body { overflow: auto; padding: 0 18px 8px; display: flex; flex-direction: column; gap: 10px; }
       .gc-modal-foot { padding: 10px 18px 15px; border-top: 1px solid var(--dsw-alias-border-l1, #e5e7eb); }
-      .gc-modal-actions { display: flex; align-items: center; gap: 7px; }
+      .gc-modal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
       .gc-spacer { flex: 1; }
       .gc-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
       .gc-workspace-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -3107,7 +3179,7 @@ window.__ModuleLoader__.load({
         const pickDirectory = () => ctx.uiWorkspace.pickDirectory()
         // A best-effort readiness mark: the Host exposes the timestamp, so an
         // installation can prove the browser half actually activated.
-        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.18.1' }).catch(() => {})
+        void api({ action: 'client-ready', userAgent: navigator.userAgent, version: '0.18.2' }).catch(() => {})
         ctx.effect(() => {
           let source
           try {

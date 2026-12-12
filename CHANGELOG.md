@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v0.18.2
+
+- Reject unmatched mentions and stale edits. Offer explicit Agent context reset on edit, clear or separately, and remove deleted room journals.
+- Track ordinary bot rounds before dispatch. Mark interrupted work for review without replaying it. Distinguish silent and tool-only Agent outcomes and show a combined task summary.
+- Keep long execution logs on demand, coalesce log writes and reuse validation of unchanged rotating backups.
+
 ## v0.18.1
 
 - Validate archives before loading, keep five rotating backups plus manual copies, recover without replaying old work, and lock unsafe writes. Add copy-only import and full history export.
